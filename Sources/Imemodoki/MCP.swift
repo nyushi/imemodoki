@@ -120,7 +120,7 @@ import Foundation
             let supported = ["2024-11-05","2025-03-26","2025-06-18","2025-11-25"]
             return result(["protocolVersion":supported.contains(version) ? version : "2025-06-18",
                            "capabilities":["tools":["listChanged":false]],
-                           "serverInfo":["name":"imemodoki","version":"0.2.0"]])
+                           "serverInfo":["name":"imemodoki","version":Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "0.2.1"]])
         case "ping": return result([:])
         case "tools/list": return result(["tools":tools])
         case "tools/call":

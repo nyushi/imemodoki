@@ -13,10 +13,10 @@ brew install --cask nyushi/tap/imemodoki
 
 Homebrew が `untrusted tap` と表示した場合は、[Cask の内容](https://github.com/nyushi/homebrew-tap/blob/main/Casks/imemodoki.rb)を確認し、信頼する場合に限り `brew trust --cask nyushi/tap/imemodoki` を実行してからインストールを再試行してください。
 
-システム設定 → キーボード → テキスト入力 → 編集 → ＋ から日本語の Imemodoki を追加します。表示されない場合は再ログインしてください。アドホック署名・未公証のため、macOS が起動をブロックすることがあります。ソースからビルドする方法も下記にあります。
+インストール時に入力ソースを登録・有効化し、IME 本体を起動します。入力メニューから Imemodoki を選んでください。アドホック署名・未公証のため、macOS が初回起動をブロックすることがあります。
 
-- 更新は別の入力ソースに切り替えてから `brew upgrade --cask imemodoki` で行います。更新後は再ログインしてください。
-- 手動インストールからの移行は、別の入力ソースを選び、辞書画面を閉じ、再ログイン後に既存の `~/Library/Input Methods/Imemodoki.app` を入力メソッドフォルダの外へ退避してからインストールします。設定は `~/Library/Application Support/Imemodoki` に残ります。
+- 更新は変換中の文字を確定してから `brew upgrade --cask imemodoki` を実行します。IME 本体だけを再起動し、選択中だった Imemodoki への復帰を試みます。起動中の MCP と辞書画面は別途開き直すまで旧版のままです。
+- 手動版が配布版と同一なら `brew install --cask --adopt nyushi/tap/imemodoki` で移行できます。異なる場合は別の入力ソースを選び、辞書画面を閉じ、既存の `~/Library/Input Methods/Imemodoki.app` を入力メソッドフォルダの外へ退避してからインストールします。設定は `~/Library/Application Support/Imemodoki` に残ります。
 - 削除は入力ソースと MCP の登録を解除してから `brew uninstall --cask imemodoki` を実行します。個人辞書と統計は削除しません。
 
 ## AI・統計とMCP
@@ -29,7 +29,7 @@ MCP の名前は `imemodoki` です。標準入出力（stdio）を使い、TCP�
 
 1. Xcode を選択した状態で `./build.sh` を実行します。初回は依存ライブラリと辞書の取得にネットワークを使います。
 2. `./install.sh` で自分のアカウントに追加します。既存の同名アプリがある場合は停止します。
-3. システム設定 → キーボード → テキスト入力 → 編集 → ＋ から日本語の Imemodoki を追加します。表示されない場合はログアウトして再ログインしてください。
+3. 入力メニューから Imemodoki を選びます。表示されない場合は下記の復旧手順を試してください。
 4. 入力メニューで Imemodoki を選び、テキストエディットで `nihongo` と入力します。少し待つと「日本語」に変わります。
 
 Space で変換または次候補、Shift + Space で前候補、Return で確定。Esc で読みへ戻し、読みの状態で Esc を押すと取り消します。Delete と Ctrl+H は読みをかな1文字ずつ削除します（しゃ → し → 空欄）。Space、上下キー、Ctrl+I・O で候補一覧が開きます。
@@ -62,7 +62,7 @@ Imemodoki 使用中に文字を選択し、Ctrl+Shift+R を押すと本文を変
 
 ## 個人設定
 
-`~/Library/Application Support/Imemodoki/settings.json` を編集し、再ログインすると反映されます。プロジェクトの settings.json は初期設定の見本です。JSON が不正な場合や必須項目が欠けている場合は内蔵設定に戻ります。
+`~/Library/Application Support/Imemodoki/settings.json` を編集し、下記の `--setup` で IME を再起動すると反映されます。プロジェクトの settings.json は初期設定の見本です。JSON が不正な場合や必須項目が欠けている場合は内蔵設定に戻ります。
 
 - delay はライブ変換までのミリ秒。-1 で手動変換のみ。
 - words は読み全体に完全一致する優先候補を並べます。たとえば「おつ」で「お疲れさまです。」を呼び出せます。
@@ -78,7 +78,13 @@ Imemodoki 使用中に文字を選択し、Ctrl+Shift+R を押すと本文を変
 
 ## 選べても文字が入らない場合
 
-元の入力ソースに戻し、プロジェクトの `Start-Imemodoki.command` を開いてから Imemodoki を選び直してください。入力ソースを選んでも本体が自動起動しない場合に、インストール済みの本体を直接起動します。ログイン項目は変更しません。
+別の入力ソースに切り替え、起動が許可されていることを確認してから、次のコマンドかプロジェクトの `Start-Imemodoki.command` で再登録・再起動します。ログイン項目は変更しません。
+
+```sh
+"$HOME/Library/Input Methods/Imemodoki.app/Contents/MacOS/Imemodoki" --setup
+```
+
+入力メニューに出ない場合はシステム設定 → キーボード → テキスト入力 → 編集 → ＋ から日本語の Imemodoki を追加してください。それでも認識されない場合は再ログインしてください。
 
 ## 変換範囲の調整
 

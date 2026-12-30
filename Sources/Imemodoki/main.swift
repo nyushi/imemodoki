@@ -624,7 +624,9 @@ private extension ComposingText {
 }
 
 MainActor.assumeIsolated {
-if CommandLine.arguments.dropFirst().first == "--mcp" {
+if let mode = CommandLine.arguments.dropFirst().first, ["--setup", "--register-input-source", "--check-input-source"].contains(mode) {
+    exit(InputSourceSetup.run(mode:mode))
+} else if CommandLine.arguments.dropFirst().first == "--mcp" {
     IMEMCP(store:.shared, stats:.shared) { reading,personal in
         defer { engine.converter.stopComposition() }
         return engine.candidates(engine.direct(reading),personal:personal)
