@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.inputmethod.Imemodoki</string>
+<key>CFBundleName</key><string>Imemodoki</string>
+<key>CFBundleExecutable</key><string>Imemodoki</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>0.2.0</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>LSUIElement</key><true/>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>InputMethodConnectionName</key><string>local.inputmethod.Imemodoki_Connection</string>
+<key>InputMethodServerControllerClass</key><string>ImemodokiController</string>
+<key>InputMethodServerDelegateClass</key><string>ImemodokiController</string>
+<key>TISIntendedLanguage</key><string>ja</string>
+<key>tsInputMethodCharacterRepertoireKey</key><array><string>Hira</string><string>Kana</string><string>Hani</string><string>Latn</string></array>
+</dict></plist>

@@ -1,0 +1,7 @@
+.build/
+.local/
+.DS_Store
+.swiftpm/
+*.sqlite3*
+*.zip
+.env

@@ -1,0 +1,655 @@
+import Carbon
+import InputMethodKit
+import KanaKanjiConverterModuleWithDefaultDictionary
+
+struct Settings: Decodable {
+    var delay = 350
+    var words = ["いめもどき": ["Imemodoki"]]
+    var punctuation = [",": "、", ".": "。", "!": "!", "?": "?"]
+    static func load() -> Settings {
+        let url = URL.homeDirectory.appending(path: "Library/Application Support/Imemodoki/settings.json")
+        return (try? JSONDecoder().decode(Settings.self, from: Data(contentsOf: url))) ?? Settings()
+    }
+}
+
+private extension ComposingText {
+    // Resolve an unfinished nasal only for conversion. Keep the original for na/nya.
+    var conversionReading: String {
+        guard convertTarget.last == "n" else { return convertTarget }
+        return String(convertTarget.dropLast()) + "ん"
+    }
+}
+
+@MainActor final class Engine {
+    let converter = KanaKanjiConverter()
+    private let predictor = KanaKanjiConverter()
+    let settings = Settings.load()
+    let directory = URL.homeDirectory.appending(path: "Library/Application Support/Imemodoki")
+    func compose(_ raw: String) -> ComposingText {
+        var input = ComposingText()
+        input.insertAtCursorPosition(raw.replacingOccurrences(of: "-", with: "ー"), inputStyle: .roman2kana)
+        return input
+    }
+    func direct(_ reading: String) -> ComposingText {
+        var input = ComposingText()
+        input.insertAtCursorPosition(reading, inputStyle: .direct)
+        return input
+    }
+    func predictions(_ input: ComposingText) -> [Entry] {
+        let prefix = input.conversionReading
+        guard (2...40).contains(prefix.count),
+              prefix.allSatisfy({ ("ぁ"..."ゖ").contains($0) || $0 == "ー" }) else { return [] }
+        let lexicon = (try? Lexicon.shared.load()) ?? Lexicon.Snapshot()
+        guard lexicon.prediction != false else { return [] }
+        var matches: [Entry] = []
+        func add(_ reading: String, _ word: String) {
+            guard reading.count > prefix.count, reading.hasPrefix(prefix),
+                  !word.isEmpty, !matches.contains(where: { $0.word == word }) else { return }
+            matches.append(Entry(reading: reading, word: word))
+        }
+        var keys = Set(lexicon.words.keys)
+        if lexicon.learning != false, let learned = lexicon.learned { keys.formUnion(learned.keys) }
+        if lexicon.learning != false, let rule = lexicon.stability, rule.enabled {
+            keys.formUnion(rule.pairs.compactMap { $0.value.locked ? $0.key : nil })
+        }
+        for key in keys.filter({ $0.hasPrefix(prefix) && $0 != prefix }).sorted(by: { ($0.count, $0) < ($1.count, $1) }) {
+            for word in lexicon.preferred(key) { add(key, word) }
+            if matches.count >= 3 { break }
+        }
+        if matches.count < 3 {
+            let result = predictor.requestCandidates(direct(prefix), options: .withDefaultDictionary(
+                requireJapanesePrediction: true, requireEnglishPrediction: false,
+                keyboardLanguage: .ja_JP, learningType: .nothing,
+                memoryDirectoryURL: directory, sharedContainerURL: directory, metadata: nil))
+            for candidate in result.mainResults {
+                add(Lexicon.hiragana(candidate.data.map(\.ruby).joined()), candidate.text)
+            }
+            predictor.stopComposition()
+        }
+        return Array(matches.prefix(3))
+    }
+
+    func candidates(_ input: ComposingText, personal: Bool = true) -> [String] {
+        let kana = input.conversionReading
+        let target = kana == input.convertTarget ? input : direct(kana)
+        var values = personal ? ((try? Lexicon.shared.load().preferred(kana)) ?? settings.words[kana] ?? []) : []
+        let result = converter.requestCandidates(target, options: .withDefaultDictionary(
+            requireJapanesePrediction: false, requireEnglishPrediction: false,
+            keyboardLanguage: .ja_JP, learningType: .nothing,
+            memoryDirectoryURL: directory, sharedContainerURL: directory, metadata: nil))
+        let katakana = kana.applyingTransform(.hiraganaToKatakana, reverse: false) ?? kana
+        for value in result.mainResults.map(\.text) + [katakana, kana] where !value.isEmpty && !values.contains(value) {
+            values.append(value)
+        }
+        return values
+    }
+}
+
+@MainActor private var engine: Engine { Shared.engine }
+@MainActor private enum Shared { static let engine = Engine() }
+@objc(ImemodokiController)
+@MainActor class Controller: IMKInputController {
+    private lazy var popup = CandidatePanel()
+    private var browsing = false
+    private struct Commit {
+        let text: String
+        let reading: String
+        let span: NSRange
+    }
+    private var usage = Usage()
+    private func record(_ counts: Usage, _ client: IMKTextInput, reading: String = "", word: String = "") {
+        guard let app = client.bundleIdentifier(), !app.isEmpty else { return }
+        Analytics.queue.async {
+            guard let settings = try? Lexicon.shared.load().agent, settings.collect else { return }
+            try? Analytics.shared.record(counts, app:app, reading:reading, word:word, settings:settings)
+        }
+    }
+    private var recent: Commit?
+    private var original: String?
+    private var lastKana: TimeInterval?
+    private var firstChoice: String?
+    private var chosen = false
+    private var replacement: NSRange?
+
+    private var input = ComposingText()
+    private var hasInput: Bool { !input.convertTarget.isEmpty }
+    private var pendingZ = false
+    private var beforeZ: String?
+    private var display = ""
+    private var choices = [String]()
+    private var segments: [(length: Int, text: String)] = []
+    private var length: Int?
+    private var remaining: String {
+        String(input.conversionReading.dropFirst(segments.reduce(0) { $0 + $1.length }))
+    }
+    // Suggestions never change the normal candidate order or the unfinished romaji.
+    private var suggestions: [Entry] = []
+    private var suggestionIndex: Int?
+    private func clearPredictions() {
+        suggestions = []
+        suggestionIndex = nil
+    }
+    private func preview(_ client: IMKTextInput) {
+        guard !suggestions.isEmpty else { return }
+        usage.predictionsShown = 1
+        let start = client.markedRange().location
+        var anchor = NSRect.zero
+        if start != NSNotFound {
+            _ = client.attributes(forCharacterIndex:start, lineHeightRectangle:&anchor)
+        }
+        popup.show(suggestions.map(\.word), index:suggestionIndex ?? -1, prefix:"",
+                   reading:input.conversionReading, suffix:"", anchor:anchor, prediction:true) { [weak self] i in
+            guard let self, self.suggestions.indices.contains(i) else { return }
+            self.suggestionIndex = i
+            self.finish(client)
+        }
+    }
+    private func suggest(_ client: IMKTextInput) {
+        suggestions = engine.predictions(input).filter { $0.word != display }
+        preview(client)
+    }
+    private func navigatePredictions(_ event: NSEvent, _ client: IMKTextInput,
+                                     _ modifiers: NSEvent.ModifierFlags, _ letter: String?) -> Bool {
+        let tab = event.keyCode == 48 && (modifiers.isEmpty || modifiers == .shift)
+        if tab && suggestions.isEmpty && !browsing && length == nil && input.isAtEndIndex && original == nil {
+            suggestions = engine.predictions(input).filter { $0.word != display }
+        }
+        guard !suggestions.isEmpty else { return false }
+        let active = suggestionIndex != nil
+        let down = modifiers.isEmpty && event.keyCode == 125
+        let up = modifiers.isEmpty && event.keyCode == 126
+        let cycle = active && modifiers == .control && (letter == "n" || letter == "p")
+        if tab || up || down || cycle {
+            pending?.cancel()
+            let backwards = modifiers == .shift || up || (cycle && letter == "p")
+            let n = suggestions.count
+            let next = ((suggestionIndex ?? (backwards ? 0 : -1)) + (backwards ? -1 : 1) + n) % n
+            suggestionIndex = next
+            mark(suggestions[next].word, client)
+            preview(client)
+            return true
+        }
+        if active {
+            if event.keyCode == 53 || (modifiers == .control && (letter == "g" || letter == "[")) {
+                resetSelection()
+                mark(input.convertTarget, client)
+                return true
+            }
+            if modifiers == .control && ["a","b","f","e","d","h","i","o","k"].contains(letter ?? "")
+                || [51,117,123,124,49].contains(event.keyCode) || modifiers == [.control,.shift] {
+                input = engine.direct(suggestions[suggestionIndex!].reading)
+                resetSelection()
+            } else if modifiers.isEmpty, let key = event.characters, key.count == 1,
+                      "abcdefghijklmnopqrstuvwxyz-'".contains(key) {
+                finish(client)
+            }
+        } else {
+            clearPredictions()
+            popup.hide()
+        }
+        return false
+    }
+    private func resetSelection() {
+        clearPredictions()
+        firstChoice = nil
+        chosen = false
+        browsing = false
+        popup.hide()
+        segments = []
+        length = nil
+        choices = []
+    }
+    private func showSelection(_ client: IMKTextInput) {
+        let head = segments.map(\.text).joined()
+        let current = choices[index]
+        let tail = length.map { String(remaining.dropFirst($0)) } ?? ""
+        display = head + current + tail
+        let active = NSRange(location: head.utf16.count, length: current.utf16.count)
+        let text = NSMutableAttributedString(string: display, attributes: [
+            .underlineStyle: NSUnderlineStyle.single.rawValue, .markedClauseSegment: 0
+        ])
+        if length != nil || browsing {
+            text.addAttributes([.underlineStyle: NSUnderlineStyle.thick.rawValue,
+                                .underlineColor: NSColor.controlAccentColor,
+                                .markedClauseSegment: 1], range: active)
+            if !tail.isEmpty {
+                text.addAttribute(.markedClauseSegment, value: 2,
+                                  range: NSRange(location: NSMaxRange(active), length: tail.utf16.count))
+            }
+        }
+        client.setMarkedText(text, selectionRange: NSRange(location: NSMaxRange(active), length: 0), replacementRange: replacement ?? range)
+        replacement = nil
+        guard browsing else { popup.hide(); return }
+        let start = client.markedRange().location
+        var rect = NSRect.zero
+        _ = client.attributes(forCharacterIndex: start == NSNotFound ? 0 : start + active.location,
+                              lineHeightRectangle: &rect)
+        let reading = remaining
+        let prefix = String(input.conversionReading.dropLast(reading.count))
+        popup.show(choices, index: index, prefix: prefix, reading: String(reading.prefix(length ?? reading.count)),
+                   suffix: tail, anchor: rect) { [weak self] i in
+            self?.select(i, client)
+        }
+    }
+    private func select(_ i: Int, _ client: IMKTextInput) {
+        guard choices.indices.contains(i) else { return }
+        if i != index { usage.candidateMoves += 1 }
+        chosen = true
+        index = i
+        browsing = false
+        showSelection(client)
+        if length == nil || length == remaining.count { finish(client) }
+    }
+    private var index = 0
+    private var pending: DispatchWorkItem?
+    private let range = NSRange(location: NSNotFound, length: 0)
+
+    private func mark(_ value: String, _ client: IMKTextInput) {
+        if value.isEmpty { usage = Usage() }
+        display = value
+        client.setMarkedText(value, selectionRange: NSRange(location: input.isAtEndIndex ? value.utf16.count : input.convertTargetBeforeCursor.utf16.count, length: 0), replacementRange: range)
+    }
+    private func finish(_ client: IMKTextInput, suffix: String = "") {
+        pending?.cancel()
+        if let i = suggestionIndex {
+            let completion = suggestions[i]
+            input = engine.direct(completion.reading)
+            display = completion.word
+            chosen = false
+        }
+        if hasInput && !display.isEmpty {
+            usage.commits = 1
+            if suggestionIndex != nil {
+                usage.predictionsShown = 1
+                usage.predictionsAccepted = 1
+            } else if let firstChoice, segments.isEmpty, length == nil || length == input.conversionReading.count {
+                usage.conversions = 1
+                usage.firstAccepted = firstChoice == display ? 1 : 0
+            }
+            if usage.conversions == 1 || usage.predictionsAccepted == 1 {
+                record(usage,client,reading:input.conversionReading,word:display)
+            } else {
+                record(usage,client)
+            }
+        }
+        usage = Usage()
+        let value = (choices.isEmpty && display == input.convertTarget ? input.conversionReading : display) + suffix
+        let reading = input.conversionReading
+        let start = value.isEmpty ? NSNotFound : client.markedRange().location
+        if chosen, segments.isEmpty, length == nil || length == reading.count,
+           let firstChoice, firstChoice != display {
+            do { try Lexicon.shared.learn(reading, display, replacing:firstChoice) } catch { NSSound.beep() }
+        }
+        original = nil
+        input = ComposingText()
+        pendingZ = false
+        beforeZ = nil
+        display = ""
+        resetSelection()
+        engine.converter.stopComposition()
+        if !value.isEmpty {
+            client.insertText(value, replacementRange: range)
+            recent = nil
+            if start != NSNotFound, !reading.isEmpty, suffix.isEmpty, value.utf16.count <= 256 {
+                recent = Commit(text:value, reading:reading, span:NSRange(location:start,length:value.utf16.count))
+            }
+        }
+    }
+    override func commitComposition(_ sender: Any!) {
+        MainActor.assumeIsolated {
+            if let client = sender as? IMKTextInput { finish(client) }
+        }
+    }
+    override func deactivateServer(_ sender: Any!) {
+        commitComposition(sender)
+        MainActor.assumeIsolated { recent = nil; lastKana = nil }
+        super.deactivateServer(sender)
+    }
+    private func convert(_ client: IMKTextInput, step: Int) {
+        if step != 0 && (!choices.isEmpty || step < 0) { usage.candidateMoves += 1 }
+        if choices.isEmpty {
+            let target = length.map { engine.direct(String(remaining.prefix($0))) } ?? input
+            choices = engine.candidates(target)
+            firstChoice = choices.first
+            chosen = step < 0
+            index = step < 0 ? choices.count - 1 : 0
+        } else {
+            chosen = step != 0
+            index = (index + step + choices.count) % choices.count
+        }
+        if !choices.isEmpty { showSelection(client) }
+    }
+    private func text(_ span: NSRange, _ client: IMKTextInput) -> String? {
+        var actual = NSRange(location: NSNotFound, length: 0)
+        guard span.location != NSNotFound, (1...256).contains(span.length),
+              let result = client.string(from: span, actualRange: &actual), actual == span, result.utf16.count == span.length else { return nil }
+        return result
+    }
+
+    private func reopen(_ client: IMKTextInput, undo: Bool) -> Bool {
+        let selection = client.selectedRange()
+        let span: NSRange
+        let reading: String
+        let word: String
+        if undo {
+            guard let last = recent, selection.length == 0, selection.location == NSMaxRange(last.span),
+                  text(last.span,client) == last.text else { return false }
+            span = last.span
+            reading = last.reading
+            word = last.text
+        } else {
+            guard let selected = text(selection,client),
+                  let kana = (recent?.text == selected ? recent?.reading : nil) ?? Lexicon.shared.reading(for:selected)
+            else { return false }
+            span = selection
+            reading = kana
+            word = selected
+        }
+        guard !reading.isEmpty else { return false }
+        recent = nil
+        if undo { record(Usage(undos:1),client,reading:reading,word:word) }
+        else { record(Usage(reconversions:1),client) }
+        original = word
+        input = engine.direct(reading)
+        if undo {
+            display = reading
+            client.setMarkedText(reading, selectionRange:NSRange(location:reading.utf16.count,length:0), replacementRange:span)
+        } else {
+            choices = engine.candidates(input)
+            if !choices.contains(word) { choices.append(word) }
+            firstChoice = choices.first
+            index = choices.firstIndex(of:word) ?? 0
+            browsing = true
+            replacement = span
+            showSelection(client)
+        }
+        return true
+    }
+
+    private func dictionary(_ client: IMKTextInput, manage: Bool) {
+        pending?.cancel()
+        var reading = ""
+        var word = ""
+        var anchor = NSRect.zero
+        if !manage {
+            let selection = client.selectedRange()
+            if selection.location != NSNotFound {
+                _ = client.attributes(forCharacterIndex:selection.location, lineHeightRectangle:&anchor)
+            }
+            if hasInput { reading = String(remaining.prefix(length ?? remaining.count)) }
+            else if let selected = text(selection,client) {
+                word = selected
+                reading = (recent?.text == selected ? recent?.reading : nil) ?? Lexicon.shared.reading(for:selected) ?? ""
+            }
+        }
+        if hasInput {
+            chosen = false
+            if !manage { display = original ?? input.conversionReading }
+            finish(client)
+        }
+        // A separate editor process can use this IME without blocking its server.
+        let task = Process()
+        task.executableURL = Bundle.main.executableURL
+        task.arguments = ["--dictionary"]
+        let pipe = Pipe()
+        task.standardInput = pipe
+        do {
+            let request = DictionaryRequest(quick: !manage, reading: String(reading.prefix(128)), word:word, anchor:anchor)
+            let data = try JSONEncoder().encode(request)
+            try task.run()
+            try pipe.fileHandleForWriting.write(contentsOf:data)
+            try pipe.fileHandleForWriting.close()
+        } catch { NSSound.beep() }
+    }
+
+    override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        MainActor.assumeIsolated { process(event, sender) }
+    }
+    private func process(_ event: NSEvent, _ sender: Any?) -> Bool {
+        guard event.type == .keyDown, let client = sender as? IMKTextInput else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let shortcut = event.charactersIgnoringModifiers?.lowercased()
+        if hasInput, navigatePredictions(event,client,modifiers,shortcut) { return true }
+        if modifiers == [.control,.shift], shortcut == "r" || shortcut == "d" {
+            dictionary(client, manage:shortcut == "d")
+            return true
+        }
+        if !hasInput, modifiers == .control, event.keyCode == 44 {
+            return reopen(client, undo:true)
+        }
+        if !hasInput, modifiers.isEmpty, event.keyCode == 104 {
+            if let lastKana, event.timestamp - lastKana < 0.55 {
+                self.lastKana = nil
+                _ = reopen(client, undo:false)
+            } else { lastKana = event.timestamp }
+            return true
+        }
+        lastKana = nil
+        if !hasInput, modifiers == [.control,.shift], shortcut == "j" {
+            return reopen(client, undo:false)
+        }
+        if !hasInput { recent = nil }
+        if event.keyCode == 102 {
+            finish(client)
+            DispatchQueue.main.async {
+                if let layout = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() {
+                    TISSelectInputSource(layout)
+                }
+            }
+            return true
+        }
+        if modifiers.isEmpty, browsing, let key = event.characters, let digit = Int(key),
+           (1...CandidatePanel.pageSize).contains(digit) {
+            select(index / CandidatePanel.pageSize * CandidatePanel.pageSize + digit - 1, client)
+            return true
+        }
+        let letter = event.charactersIgnoringModifiers?.lowercased()
+        if hasInput, modifiers == .control, let letter {
+            pending?.cancel()
+            switch letter {
+            case "n", "p":
+                browsing = true
+                convert(client, step: letter == "n" ? 1 : -1)
+                return true
+            case "j", "m":
+                finish(client)
+                return true
+            case "g", "[":
+                cancel(client)
+                return true
+            case "f", "b":
+                if length != nil { return moveSegment(letter == "f", client) }
+                return edit(letter, client)
+            case "a", "e", "d", "h":
+                return edit(letter, client)
+            case "i", "o", "k":
+                let reading = remaining
+                guard !reading.isEmpty else { return true }
+                browsing = letter != "k"
+                if letter == "k" {
+                    chosen = false
+                    firstChoice = nil
+                    let part = String(reading.prefix(length ?? reading.count))
+                    choices = [part.applyingTransform(.hiraganaToKatakana, reverse: false) ?? part, part]
+                    index = 0
+                    showSelection(client)
+                } else {
+                    usage.segmentEdits += 1
+                    length = min(reading.count, max(1, (length ?? reading.count) + (letter == "i" ? -1 : 1)))
+                    choices = []
+                    convert(client, step: 0)
+                }
+                return true
+            default: break
+            }
+        }
+        if hasInput, modifiers.isEmpty, event.keyCode == 124 || event.keyCode == 123 {
+            let forward = event.keyCode == 124
+            if length != nil { return moveSegment(forward, client) }
+            return edit(forward ? "f" : "b", client)
+        }
+        return processKey(event, client)
+    }
+
+    private func moveSegment(_ forward: Bool, _ client: IMKTextInput) -> Bool {
+        guard let count = length, !choices.isEmpty else { return true }
+        if forward {
+            guard count < remaining.count else { return true }
+            segments.append((count, choices[index]))
+            length = remaining.count
+        } else {
+            guard let last = segments.popLast() else { return true }
+            length = last.length
+        }
+        choices = []
+        browsing = true
+        convert(client, step: 0)
+        return true
+    }
+
+    private func edit(_ key: String, _ client: IMKTextInput) -> Bool {
+        pending?.cancel()
+        resetSelection()
+        pendingZ = false
+        beforeZ = nil
+        let count = input.convertTarget.count
+        switch key {
+        case "h": input.deleteBackwardFromCursorPosition(count: 1)
+        case "d": input.deleteForwardFromCursorPosition(count: 1)
+        default:
+            let distance = ["a": -count, "e": count, "f": 1, "b": -1][key] ?? 0
+            _ = input.moveCursorFromCursorPosition(count: distance)
+        }
+        mark(input.convertTarget, client)
+        return true
+    }
+
+    private func cancel(_ client: IMKTextInput) {
+        if let original {
+            usage = Usage()
+            firstChoice = nil
+            chosen = false
+            display = original
+            finish(client)
+            return
+        }
+        if choices.isEmpty {
+            input = ComposingText()
+            pendingZ = false
+        }
+        resetSelection()
+        mark(input.convertTarget, client)
+    }
+
+    private func processKey(_ event: NSEvent, _ client: IMKTextInput) -> Bool {
+        if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            if hasInput { finish(client) }
+            return false
+        }
+        pending?.cancel()
+        let key = event.characters ?? ""
+        if pendingZ, let symbol = Symbols.prefixed(key) {
+            input.deleteBackwardFromCursorPosition(count: 1)
+            pendingZ = false
+            if input.isAtEndIndex {
+                display = beforeZ ?? input.convertTarget
+                finish(client, suffix: symbol)
+            } else {
+                input.insertAtCursorPosition(symbol, inputStyle: .direct)
+                resetSelection()
+                mark(input.convertTarget, client)
+            }
+            return true
+        }
+        if browsing, key == "x" {
+            convert(client, step: -1)
+            return true
+        }
+        if let symbol = engine.settings.punctuation[key] ?? Symbols.normal[key] {
+            if !input.isAtEndIndex && choices.isEmpty {
+                input.insertAtCursorPosition(symbol, inputStyle: .direct)
+                mark(input.convertTarget, client)
+            } else {
+                finish(client, suffix: symbol)
+            }
+            return true
+        }
+        switch event.keyCode {
+        case 36, 76:
+            guard hasInput else { return false }
+            finish(client)
+            return true
+        case 125 where hasInput, 126 where hasInput:
+            browsing = true
+            convert(client, step: event.keyCode == 126 ? -1 : 1)
+            return true
+        case 49 where hasInput:
+            if browsing, !choices.isEmpty, index == choices.count - 1, !event.modifierFlags.contains(.shift) {
+                dictionary(client, manage:false)
+                return true
+            }
+            browsing = true
+            convert(client, step: event.modifierFlags.contains(.shift) ? -1 : 1)
+            return true
+        case 53 where hasInput:
+            cancel(client)
+            return true
+        case 51 where hasInput:
+            return edit("h", client)
+        case 117 where hasInput:
+            return edit("d", client)
+        default:
+            guard key.count == 1, "abcdefghijklmnopqrstuvwxyz-'".contains(key) else {
+                if hasInput { finish(client) }
+                return false
+            }
+            beforeZ = key == "z" && input.isAtEndIndex ? display : nil
+            input.insertAtCursorPosition(key == "-" ? "ー" : key, inputStyle: .roman2kana)
+            pendingZ = key == "z" && input.convertTargetBeforeCursor.last == "z"
+        }
+        resetSelection()
+        let kana = input.convertTarget
+        mark(pendingZ ? beforeZ.map { $0 + "z" } ?? kana : kana, client)
+        if hasInput, input.isAtEndIndex, kana != "n", input.conversionReading.last?.isASCII == false {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.hasInput, !self.browsing, self.original == nil else { return }
+                if engine.settings.delay >= 0 { self.convert(client, step: 0) }
+                self.suggest(client)
+            }
+            pending = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(engine.settings.delay < 0 ? 350 : engine.settings.delay), execute: work)
+        }
+        return true
+    }
+}
+
+MainActor.assumeIsolated {
+if CommandLine.arguments.dropFirst().first == "--mcp" {
+    IMEMCP(store:.shared, stats:.shared) { reading,personal in
+        defer { engine.converter.stopComposition() }
+        return engine.candidates(engine.direct(reading),personal:personal)
+    }.run()
+} else if CommandLine.arguments.dropFirst().first == "--predict" {
+    for raw in CommandLine.arguments.dropFirst(2) {
+        print(raw, engine.predictions(engine.compose(raw)).map { "\($0.reading)→\($0.word)" })
+    }
+} else if CommandLine.arguments.dropFirst().first == "--convert" {
+    for raw in CommandLine.arguments.dropFirst(2) {
+        let input = engine.compose(raw)
+        print(input.conversionReading, engine.candidates(input).prefix(5))
+        engine.converter.stopComposition()
+    }
+} else if CommandLine.arguments.dropFirst().first == "--dictionary" {
+    DictionaryApp().run()
+} else {
+    Analytics.queue.async {
+        if FileManager.default.fileExists(atPath:Analytics.shared.url.path),
+           let state = try? Lexicon.shared.load() {
+            try? Analytics.shared.prune(state.agent ?? AgentSettings())
+        }
+    }
+    let app = NSApplication.shared
+    let server = IMKServer(name: Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String, bundleIdentifier: Bundle.main.bundleIdentifier!)!
+    withExtendedLifetime(server) { app.run() }
+}
+}
