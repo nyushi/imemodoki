@@ -7,8 +7,11 @@ macOS 15 以降向けの個人用日本語入力。 [Mozkey](https://github.com/
 配布バイナリは Apple Silicon 搭載の Mac、macOS 15 以降に対応しています。
 
 ```sh
+brew tap nyushi/tap
 brew install --cask nyushi/tap/imemodoki
 ```
+
+Homebrew が `untrusted tap` と表示した場合は、[Cask の内容](https://github.com/nyushi/homebrew-tap/blob/main/Casks/imemodoki.rb)を確認し、信頼する場合に限り `brew trust --cask nyushi/tap/imemodoki` を実行してからインストールを再試行してください。
 
 システム設定 → キーボード → テキスト入力 → 編集 → ＋ から日本語の Imemodoki を追加します。表示されない場合は再ログインしてください。アドホック署名・未公証のため、macOS が起動をブロックすることがあります。ソースからビルドする方法も下記にあります。
 
