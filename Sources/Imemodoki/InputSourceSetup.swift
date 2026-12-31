@@ -13,12 +13,12 @@ import Carbon
         return Unmanaged<CFString>.fromOpaque(value).takeUnretainedValue() as String
     }
 
-    private static func currentID() -> String? {
+    static func currentID() -> String? {
         guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return nil }
         return property(current, kTISPropertyInputSourceID)
     }
 
-    private static func sources(enabledOnly: Bool) -> [TISInputSource] {
+    static func sources(enabledOnly: Bool) -> [TISInputSource] {
         let query = [kTISPropertyBundleID as String:identifier] as CFDictionary
         return TISCreateInputSourceList(query, !enabledOnly)?.takeRetainedValue() as? [TISInputSource] ?? []
     }

@@ -3,6 +3,12 @@ import InputMethodKit
 import KanaKanjiConverterModuleWithDefaultDictionary
 
 struct Settings: Decodable {
+    var voice: String?
+    var voiceDictionary: Bool?
+    var voiceFromABC: Bool?
+    var voiceFastPreview: Bool?
+    var voicePreview: Bool?
+    var voiceInlinePreview: Bool?
     var delay = 350
     var words = ["いめもどき": ["Imemodoki"]]
     var punctuation = [",": "、", ".": "。", "!": "!", "?": "?"]
@@ -300,9 +306,74 @@ private extension ComposingText {
             if let client = sender as? IMKTextInput { finish(client) }
         }
     }
+    private var voice: VoiceInput?
+    private var gesture = OptionGesture()
+    private var optionTimer: Timer?
+
+    override func activateServer(_ sender: Any!) {
+        super.activateServer(sender)
+        MainActor.assumeIsolated {
+            optionTimer?.invalidate()
+            guard #available(macOS 26, *), engine.settings.voice != "off",
+                  let target = (sender as? IMKTextInput) ?? self.client() else { return }
+            gesture = OptionGesture()
+            if VoiceWake.consume() {
+                optionChanged(.option, target, alreadyHeld: true)
+            } else {
+                _ = gesture.update(VoiceInput.modifiers, keyDown: true)
+            }
+            let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
+                MainActor.assumeIsolated {
+                    guard let self else { timer.invalidate(); return }
+                    self.optionChanged(VoiceInput.modifiers, target)
+                }
+            }
+            timer.tolerance = 0.01
+            optionTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+
+    private func optionChanged(_ flags: NSEvent.ModifierFlags, _ client: IMKTextInput, alreadyHeld: Bool = false) {
+        guard #available(macOS 26, *), engine.settings.voice != "off",
+              let action = gesture.update(flags) else { return }
+        switch action {
+        case .cancel: voice?.cancel()
+        case .release: voice?.release()
+        case .press:
+            guard !hasInput else { return }
+            if voice == nil { voice = VoiceInput() }
+            let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let draft = VoiceComposition(client, inline: engine.settings.voiceInlinePreview == true)
+            voice?.press(alreadyHeld: alreadyHeld, classic: engine.settings.voice == "dictation",
+                         livePreview: engine.settings.voicePreview != false,
+                         fastPreview: engine.settings.voiceFastPreview != false, dictionary: {
+                let words = engine.settings.voiceDictionary == false ? [:] : (try? Lexicon.shared.load().words) ?? [:]
+                return VoiceText(words: words, questionMark: engine.settings.punctuation["?"] ?? "?")
+            }, valid: { [weak self] in
+                self?.hasInput == false && app == NSWorkspace.shared.frontmostApplication?.processIdentifier
+            }, preview: { partial in
+                draft.preview(partial)
+            }, discard: { draft.discard() }, insert: { [weak self] text in
+                guard let self else { draft.discard(); return false }
+                self.recent = nil
+                return draft.commit(text)
+            })
+        }
+    }
+
+    override func recognizedEvents(_ sender: Any!) -> Int {
+        Int(NSEvent.EventTypeMask.keyDown.rawValue | NSEvent.EventTypeMask.flagsChanged.rawValue)
+    }
     override func deactivateServer(_ sender: Any!) {
+        MainActor.assumeIsolated {
+            optionTimer?.invalidate()
+            optionTimer = nil
+            voice?.cancel()
+            recent = nil
+            lastKana = nil
+        }
         commitComposition(sender)
-        MainActor.assumeIsolated { recent = nil; lastKana = nil }
         super.deactivateServer(sender)
     }
     private func convert(_ client: IMKTextInput, step: Int) {
@@ -406,7 +477,14 @@ private extension ComposingText {
         MainActor.assumeIsolated { process(event, sender) }
     }
     private func process(_ event: NSEvent, _ sender: Any?) -> Bool {
-        guard event.type == .keyDown, let client = sender as? IMKTextInput else { return false }
+        guard let client = sender as? IMKTextInput else { return false }
+        if event.type == .flagsChanged {
+            optionChanged(event.modifierFlags, client)
+            return false
+        }
+        guard event.type == .keyDown else { return false }
+        _ = gesture.update(event.modifierFlags, keyDown: true)
+        if voice?.cancel() == true && event.keyCode == 53 { return true }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let shortcut = event.charactersIgnoringModifiers?.lowercased()
         if hasInput, navigatePredictions(event,client,modifiers,shortcut) { return true }
@@ -652,6 +730,10 @@ if let mode = CommandLine.arguments.dropFirst().first, ["--setup", "--register-i
     }
     let app = NSApplication.shared
     let server = IMKServer(name: Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String, bundleIdentifier: Bundle.main.bundleIdentifier!)!
+    if #available(macOS 26, *) {
+        let settings = Settings.load()
+        if settings.voice != "off", settings.voiceFromABC != false { VoiceWake.start() }
+    }
     withExtendedLifetime(server) { app.run() }
 }
 }

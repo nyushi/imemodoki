@@ -1,7 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-swift build -c release
+# SwiftPM can otherwise stamp the deployment target as the linked SDK.
+sdk=$(xcrun --sdk macosx --show-sdk-version)
+swift build -c release -Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker "$sdk"
 bin=$(swift build -c release --show-bin-path)
 stage=$(mktemp -d)
 app="$stage/Imemodoki.app"
@@ -14,7 +16,16 @@ for bundle in "$bin"/*.bundle; do
     ditto "$bundle" "$app/Contents/Resources/$(basename "$bundle")"
 done
 xattr -cr "$app"
-codesign --force --sign - "$app"
+# Never embed a personal development identity in the public archive.
+identity=-
+if [[ "${1:-}" != --release && -f .local/signing-identity ]]; then
+    identity=$(<.local/signing-identity)
+    if [[ ! $identity =~ ^[0-9A-Fa-f]{40}$ ]]; then
+        echo "Invalid local signing certificate fingerprint." >&2
+        exit 1
+    fi
+fi
+codesign --force --sign "$identity" "$app"
 codesign --verify --strict "$app"
 "$app/Contents/MacOS/Imemodoki" --convert nihongo imemodoki
 if [[ "${1:-}" == --release ]]; then
