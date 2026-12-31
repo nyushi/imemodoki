@@ -9,13 +9,29 @@ macOS 15 以降向けの個人用日本語入力。 [Mozkey](https://github.com/
 ```sh
 brew tap nyushi/tap
 brew install --cask nyushi/tap/imemodoki
+"$HOME/Library/Input Methods/Imemodoki.app/Contents/MacOS/Imemodoki" --setup
 ```
 
 Homebrew が `untrusted tap` と表示した場合は、[Cask の内容](https://github.com/nyushi/homebrew-tap/blob/main/Casks/imemodoki.rb)を確認し、信頼する場合に限り `brew trust --cask nyushi/tap/imemodoki` を実行してからインストールを再試行してください。
 
-インストール時に入力ソースを登録・有効化し、IME 本体を起動します。入力メニューから Imemodoki を選んでください。アドホック署名・未公証のため、macOS が初回起動をブロックすることがあります。
+上記の `--setup` が入力ソースの登録と有効化、IME の起動を行います。入力メニューから Imemodoki を選んでください。アドホック署名・未公証のため、macOS が初回起動をブロックすることがあります。
 
-- 更新は変換中の文字を確定してから `brew upgrade --cask imemodoki` を実行します。IME 本体だけを再起動し、選択中だった Imemodoki への復帰を試みます。起動中の MCP と辞書画面は別途開き直すまで旧版のままです。
+### Homebrew での更新
+
+入力中の文字を確定してから、次のコマンドで更新と再登録をまとめて実行できます。初回は `brew update` で tap を更新してください。[更新コマンドの内容](https://github.com/nyushi/homebrew-tap/blob/main/cmd/brew-imemodoki-update)を確認して信頼する場合、Homebrew が要求したときだけ `brew trust --command nyushi/tap/imemodoki-update` を実行します。
+
+```sh
+brew imemodoki-update
+```
+
+未インストール時はインストールします。最新版でも再登録と再起動を行い、失敗した場合はエラーを返します。起動中の MCP と辞書画面は別途開き直すまで旧版のままです。
+
+標準の Homebrew コマンドでも更新できます。Cask の更新後処理はサンドボックスから macOS のアプリ起動サービスに接続できないため、次のように更新成功後にシェルから `--setup` を実行してください。
+
+```sh
+brew upgrade --cask imemodoki && "$HOME/Library/Input Methods/Imemodoki.app/Contents/MacOS/Imemodoki" --setup
+```
+
 - 手動版が配布版と同一なら `brew install --cask --adopt nyushi/tap/imemodoki` で移行できます。異なる場合は別の入力ソースを選び、辞書画面を閉じ、既存の `~/Library/Input Methods/Imemodoki.app` を入力メソッドフォルダの外へ退避してからインストールします。設定は `~/Library/Application Support/Imemodoki` に残ります。
 - 削除は入力ソースと MCP の登録を解除してから `brew uninstall --cask imemodoki` を実行します。個人辞書と統計は削除しません。
 
