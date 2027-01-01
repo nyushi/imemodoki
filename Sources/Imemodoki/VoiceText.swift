@@ -14,6 +14,33 @@ struct VoiceText {
         longest = terms.keys.map(\.count).max() ?? 0
     }
 
+    // Make embedded line breaks and controls visible in the single-line HUD.
+    static func visible(_ text: String) -> String {
+        text.unicodeScalars.map { scalar in
+            switch scalar.value {
+            case 0x0A: return "⏎"
+            case 0x0D: return "␍"
+            case 0x09: return "⇥"
+            default:
+                return (CharacterSet.controlCharacters.contains(scalar) || CharacterSet.newlines.contains(scalar)) ? "⟦U+" + String(scalar.value, radix: 16, uppercase: true) + "⟧" : String(scalar)
+            }
+        }.joined()
+    }
+
+    static func isTerminal(_ bundle: String?) -> Bool {
+        guard let bundle else { return false }
+        return ["com.apple.terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
+                "org.alacritty", "net.kovidgoyal.kitty", "com.github.wez.wezterm"].contains(bundle.lowercased())
+    }
+
+    // A dictation containing newlines/control keys may submit or run terminal input.
+    // Keep multiline ordinary text intact; only the known terminal case is rejected.
+    static func canInsert(_ text: String, terminal: Bool) -> Bool {
+        !terminal || !text.unicodeScalars.contains {
+            CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+        }
+    }
+
     // Preserve English word boundaries, line breaks and intentional full-width spaces.
     private static let spacing = try! NSRegularExpression(
         pattern: #"(?<=[\p{Han}\p{Hiragana}\p{Katakana}ー]) +(?=[A-Za-z0-9])|(?<=[A-Za-z0-9]) +(?=[\p{Han}\p{Hiragana}\p{Katakana}ー])"#)

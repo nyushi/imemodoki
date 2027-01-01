@@ -16,6 +16,7 @@ import AppKit
  c.t.string="前後"
  c.t.setSelectedRange(NSRange(location:1,length:0))
  let live = VoiceComposition(c)
+ precondition(live.isCurrentSelection)
  for partial in ["あ","明日","明日の会議","明日の会議は午後"] {
      live.preview(partial)
      precondition(c.t.string == "前後" && !c.t.hasMarkedText() && c.insertions == 0)
@@ -36,6 +37,7 @@ import AppKit
  precondition(c.t.string == "前確定後" && !c.t.hasMarkedText() && c.insertions == 2)
  let moved = VoiceComposition(c)
  c.t.setSelectedRange(NSRange(location:0,length:0))
+ precondition(!moved.isCurrentSelection)
  moved.commit("別の位置")
  precondition(c.t.string == "前確定後" && c.insertions == 2)
  print("PASS panel-only, complete final once, cancel, replace, moved caret")

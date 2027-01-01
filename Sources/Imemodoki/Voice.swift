@@ -1,3 +1,4 @@
+import Carbon
 import AppKit
 import AVFoundation
 import Speech
@@ -105,7 +106,8 @@ enum JapaneseSpeech {
         }()
         do {
             var converter: AVAudioConverter?
-            for await buffer in audio {
+            var submitted = false
+            for await buffer in audio where buffer.frameLength > 0 {
                 try Task.checkCancellation()
                 if converter == nil {
                     converter = AVAudioConverter(from: buffer.format, to: format)
@@ -123,11 +125,23 @@ enum JapaneseSpeech {
                     return buffer
                 }
                 if status == .error { throw Failure.format }
-                if out.frameLength > 0 { sink.yield(AnalyzerInput(buffer: out)) }
+                if out.frameLength > 0 {
+                    sink.yield(AnalyzerInput(buffer: out))
+                    submitted = true
+                }
             }
             sink.finish()
             try Task.checkCancellation()
-            try await analyzer.finalizeAndFinishThroughEndOfInput()
+            // Without a first sample the analyzer has no end time to finalize.
+            guard submitted else {
+                await analyzer.cancelAndFinishNow()
+                return ""
+            }
+            try await withTaskCancellationHandler {
+                try await analyzer.finalizeAndFinishThroughEndOfInput()
+            } onCancel: {
+                Task { await analyzer.cancelAndFinishNow() }
+            }
             let final = try await result
             await live.update(final, end: .infinity, authoritative: true, emit: preview)
             await quick
@@ -154,13 +168,23 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
 }
 
 @MainActor final class VoiceInput {
+    private static let chime = loadSound("VoiceStart")
+    private static let warning = loadSound("VoiceNoTarget")
+    private static func loadSound(_ name: String) -> AVAudioPlayer? {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "wav"),
+              let player = try? AVAudioPlayer(contentsOf: url) else { return nil }
+        player.volume = 0.45
+        return player
+    }
     private var audio: AVAudioEngine?
     private var sink: AsyncStream<AVAudioPCMBuffer>.Continuation?
     private var job: Task<Void, Never>?
     private var id = UUID()
     private var rollback: (() -> Void)?
     private var held = false
+    private var lastWarning = -Double.infinity
     var listeningForKeys: Bool { job != nil }
+    var finalizing: Bool { job != nil && !held }
     private var watchdog: Timer?
     private let label = NSTextField(labelWithString: "")
     private let transcript = NSTextField(labelWithString: "")
@@ -227,11 +251,12 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         transcript.isHidden = !expanded
         panel.invalidateShadow()
     }
-    private func show(_ message: String, brief: Bool = false) {
+    private func show(_ message: String, brief: Bool = false, warning: Bool = false) {
         transcript.stringValue = ""
         layoutPanel(width: max(240, ceil((message as NSString).size(withAttributes:
             [.font: NSFont.systemFont(ofSize: 14, weight: .medium)]).width) + 84), expanded: false)
-        status(message, icon: brief ? "info.circle.fill" : "waveform.circle.fill", tint: .systemGray)
+        let icon = warning ? "exclamationmark.circle.fill" : (brief ? "info.circle.fill" : "waveform.circle.fill")
+        status(message, icon: icon, tint: warning ? .systemOrange : .systemGray)
         panel.orderFrontRegardless()
         if brief {
             let token = id
@@ -263,7 +288,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
             guard let self, self.id == token, live, !self.transcript.isHidden, valid() else { return }
             let text = rules.apply(partial)
             guard !text.isEmpty else { return }
-            let line = text.replacingOccurrences(of: "\n", with: " ")
+            let line = VoiceText.visible(text)
             if self.transcript.stringValue != line {
                 self.transcript.textColor = .labelColor
                 self.transcript.stringValue = line
@@ -276,13 +301,14 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
 
     func finishing() {
         if transcript.isHidden { show("音声を変換中…"); return }
+        if transcript.stringValue == "聞き取り中…" { transcript.stringValue = "確定中…" }
         status("確定中…", icon: "ellipsis.circle.fill", tint: .systemGray)
         panel.display()
     }
 
     func showCommitted(_ value: String) {
         guard !transcript.isHidden else { panel.orderOut(nil); return }
-        transcript.stringValue = value.replacingOccurrences(of: "\n", with: " ")
+        transcript.stringValue = VoiceText.visible(value)
         transcript.textColor = .labelColor
         status("入力しました", icon: "checkmark.circle.fill", tint: .systemGreen)
         panel.display()
@@ -319,7 +345,18 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         undo?()
         return active
     }
-    func press(alreadyHeld: Bool = false, classic: Bool, livePreview: Bool = true, fastPreview: Bool = true, dictionary: @escaping () -> VoiceText = { VoiceText(words: [:]) }, valid: @escaping () -> Bool, preview: @escaping (String) -> Void = { _ in },
+    func warnNoTarget(sound: Bool) {
+        guard job == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if sound && now - lastWarning > 0.45 {
+            Self.warning?.currentTime = 0
+            Self.warning?.play()
+        }
+        lastWarning = now
+        show("入力欄を選んでから、もう一度長押ししてください", brief: true, warning: true)
+    }
+
+    func press(alreadyHeld: Bool = false, hasTarget: @escaping () -> Bool = { true }, startSound: Bool = true, classic: Bool, livePreview: Bool = true, fastPreview: Bool = true, dictionary: @escaping () -> VoiceText = { VoiceText(words: [:]) }, valid: @escaping () -> Bool, accept: @escaping (String) -> Bool = { _ in true }, preview: @escaping (String) -> Void = { _ in },
                discard: @escaping () -> Void = {}, insert: @escaping (String) -> Bool) {
         guard #available(macOS 26, *) else { return }
         guard job == nil else { return }
@@ -330,7 +367,24 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         job = Task { [weak self] in
             if !alreadyHeld { try? await Task.sleep(for: .milliseconds(300)) }
             guard let self, self.id == token else { return }
-            guard valid(), Self.modifiers == .option else { cancel(); return }
+            guard !IsSecureEventInputEnabled(), valid(), Self.modifiers == .option else { cancel(); return }
+            // Do not prompt for microphone access or open the input device without a target.
+            // IMK can activate before the editor publishes its selection.
+            var ready = hasTarget()
+            for _ in 0..<4 {
+                if ready { break }
+                try? await Task.sleep(for: .milliseconds(40))
+                guard self.id == token else { return }
+                guard !IsSecureEventInputEnabled(), valid(), Self.modifiers == .option else { cancel(); return }
+                ready = hasTarget()
+            }
+            guard self.id == token else { return }
+            guard !IsSecureEventInputEnabled(), valid(), Self.modifiers == .option else { cancel(); return }
+            guard ready else {
+                cancel()
+                warnNoTarget(sound: startSound)
+                return
+            }
             switch AVCaptureDevice.authorizationStatus(for: .audio) {
             case .notDetermined:
                 cancel()
@@ -344,6 +398,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                 return
             }
             show("Imemodoki　マイクを準備中…")
+            let cue = startSound ? Self.chime : nil
             let engine = AVAudioEngine()
             let node = engine.inputNode
             let format = node.outputFormat(forBus: 0)
@@ -358,6 +413,9 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
             node.installTap(onBus: 0, bufferSize: 512, format: format, block: capture(into: writer))
             do {
                 try engine.start()
+                guard !IsSecureEventInputEnabled(), valid(), Self.modifiers == .option else { cancel(); return }
+                cue?.currentTime = 0
+                cue?.play()
                 let started = ProcessInfo.processInfo.systemUptime
                 watchdog = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
                     MainActor.assumeIsolated {
@@ -365,7 +423,8 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                         let elapsed = Int(ProcessInfo.processInfo.systemUptime - started)
                         let time = String(format: "%d:%02d", elapsed / 60, elapsed % 60)
                         if self.clock.stringValue != time { self.clock.stringValue = time }
-                        if !valid() { self.cancel() }
+                        if IsSecureEventInputEnabled() { self.cancel(); return }
+                        if !valid() || self.audio?.isRunning != true { self.release() }
                         else if !Self.modifiers.contains(.option) { self.release() }
                         else if ProcessInfo.processInfo.systemUptime - started >= 60 { self.release() }
                     }
@@ -373,16 +432,24 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                 let text = try await recognize(stream, classic: classic, live: livePreview, fastPreview: fastPreview, rules: dictionary(),
                                                valid: valid, preview: preview)
                 guard id == token else { return }
-                guard valid(), !text.isEmpty else {
+                guard !IsSecureEventInputEnabled() else { cancel(); return }
+                guard accept(text) else {
+                    cancel()
+                    show("端末には改行や制御文字を含む音声を入力できません", brief: true, warning: true)
+                    return
+                }
+                guard !text.isEmpty else {
                     cancel()
                     if text.isEmpty { show("音声を認識できませんでした", brief: true) }
                     return
                 }
+                let allowed = valid()
+                if !allowed { rollback?() }
                 rollback = nil
                 job = nil
                 held = false
                 stop()
-                let inserted = insert(text)
+                let inserted = VoiceHistory.shared.deliver(text) { allowed && insert(text) }
                 guard id == token else { return }
                 if inserted { showCommitted(text) }
                 else { panel.orderOut(nil) }
@@ -402,6 +469,12 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         guard audio != nil else { cancel(); return }
         stop()
         finishing()
+        let token = id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.id == token, self.finalizing else { return }
+            self.cancel()
+            self.show("音声認識がタイムアウトしました。もう一度お試しください", brief: true, warning: true)
+        }
     }
 }
 

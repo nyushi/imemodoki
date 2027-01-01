@@ -15,6 +15,18 @@ import InputMethodKit
         initial = client.selectedRange()
     }
 
+    var hasTarget: Bool { initial.location != NSNotFound && initial.location >= 0 }
+    var unchanged: Bool { client.selectedRange() == initial }
+
+    var isCurrentSelection: Bool {
+        guard !finished else { return false }
+        if let marked {
+            return ownsMark && client.selectedRange() == NSRange(location: NSMaxRange(marked), length: 0)
+        }
+        return client.selectedRange() == initial
+    }
+
+
     private var ownsMark: Bool {
         guard let marked, client.markedRange() == marked else { return false }
         var actual = current
@@ -51,7 +63,7 @@ import InputMethodKit
     }
 
     @discardableResult func commit(_ value: String) -> Bool {
-        guard !finished else { return false }
+        guard !finished, hasTarget else { return false }
         finished = true
         if let marked {
             guard ownsMark else { return false }

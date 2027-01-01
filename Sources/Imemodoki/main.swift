@@ -5,6 +5,7 @@ import KanaKanjiConverterModuleWithDefaultDictionary
 struct Settings: Decodable {
     var voice: String?
     var voiceDictionary: Bool?
+    var voiceStartSound: Bool?
     var voiceFromABC: Bool?
     var voiceFastPreview: Bool?
     var voicePreview: Bool?
@@ -104,7 +105,7 @@ private extension ComposingText {
     }
     private var usage = Usage()
     private func record(_ counts: Usage, _ client: IMKTextInput, reading: String = "", word: String = "") {
-        guard let app = client.bundleIdentifier(), !app.isEmpty else { return }
+        guard !IsSecureEventInputEnabled(), let app = client.bundleIdentifier(), !app.isEmpty else { return }
         Analytics.queue.async {
             guard let settings = try? Lexicon.shared.load().agent, settings.collect else { return }
             try? Analytics.shared.record(counts, app:app, reading:reading, word:word, settings:settings)
@@ -282,7 +283,7 @@ private extension ComposingText {
         let value = (choices.isEmpty && display == input.convertTarget ? input.conversionReading : display) + suffix
         let reading = input.conversionReading
         let start = value.isEmpty ? NSNotFound : client.markedRange().location
-        if chosen, segments.isEmpty, length == nil || length == reading.count,
+        if !IsSecureEventInputEnabled(), chosen, segments.isEmpty, length == nil || length == reading.count,
            let firstChoice, firstChoice != display {
             do { try Lexicon.shared.learn(reading, display, replacing:firstChoice) } catch { NSSound.beep() }
         }
@@ -306,7 +307,59 @@ private extension ComposingText {
             if let client = sender as? IMKTextInput { finish(client) }
         }
     }
-    private var voice: VoiceInput?
+    private static weak var active: Controller?
+    private static let recorder = VoiceInput()
+    private var session = UUID()
+    private var target: IMKTextInput?
+    private var belongsToFrontApp: Bool {
+        guard let client = target, let front = NSWorkspace.shared.frontmostApplication else { return false }
+        return client.bundleIdentifier() == front.bundleIdentifier
+    }
+
+    static func startHistory() {
+        let history = VoiceHistory.shared
+        history.retry = { text in
+            guard let owner = active, owner.belongsToFrontApp, let client = owner.target, !owner.hasInput,
+                  !IsSecureEventInputEnabled() else { return false }
+            return owner.sendVoice(text, draft: VoiceComposition(client))
+        }
+        VoiceWake.start(fromABC: engine.settings.voiceFromABC != false, history: {
+            guard !recorder.listeningForKeys else { return }
+            if engine.settings.voiceFromABC == false && InputSourceSetup.currentID() == "com.apple.keylayout.ABC" { return }
+            if !history.visible, InputSourceSetup.currentID() == "com.apple.keylayout.ABC",
+               let source = InputSourceSetup.sources(enabledOnly:true).first {
+                _ = TISSelectInputSource(source)
+            }
+            history.toggle()
+        }, noClient: {
+            guard !recorder.listeningForKeys, active?.belongsToFrontApp != true else { return }
+            recorder.warnNoTarget(sound: engine.settings.voiceStartSound != false)
+        })
+        NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.sessionDidResignActiveNotification, object:nil, queue:.main) { _ in
+            MainActor.assumeIsolated {
+                recorder.cancel()
+                VoiceHistory.shared.clear()
+                VoiceHistory.shared.close()
+            }
+        }
+    }
+
+    private func sendVoice(_ text: String, draft: VoiceComposition) -> Bool {
+        guard !hasInput, !IsSecureEventInputEnabled() else { return false }
+        recent = nil
+        // History retries must check the destination again, including a different terminal.
+        guard VoiceText.canInsert(text, terminal: VoiceText.isTerminal(target?.bundleIdentifier())),
+              draft.commit(text) else { return false }
+        let token = session
+        DispatchQueue.main.asyncAfter(deadline:.now() + 0.25) { [weak self] in
+            guard let self, self.session == token, Self.active === self,
+                  self.belongsToFrontApp, !self.hasInput, !Self.recorder.listeningForKeys,
+                  !VoiceHistory.shared.visible, !IsSecureEventInputEnabled(), draft.unchanged else { return }
+            VoiceHistory.shared.unconfirmed(text)
+        }
+        return true
+    }
+
     private var gesture = OptionGesture()
     private var optionTimer: Timer?
 
@@ -316,6 +369,9 @@ private extension ComposingText {
             optionTimer?.invalidate()
             guard #available(macOS 26, *), engine.settings.voice != "off",
                   let target = (sender as? IMKTextInput) ?? self.client() else { return }
+            Self.active = self
+            self.target = target
+            session = UUID()
             gesture = OptionGesture()
             if VoiceWake.consume() {
                 optionChanged(.option, target, alreadyHeld: true)
@@ -338,28 +394,42 @@ private extension ComposingText {
         guard #available(macOS 26, *), engine.settings.voice != "off",
               let action = gesture.update(flags) else { return }
         switch action {
-        case .cancel: voice?.cancel()
-        case .release: voice?.release()
+        case .cancel: if !Self.recorder.finalizing { Self.recorder.cancel() }
+        case .release: Self.recorder.release()
         case .press:
-            guard !hasInput else { return }
-            if voice == nil { voice = VoiceInput() }
-            let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            let draft = VoiceComposition(client, inline: engine.settings.voiceInlinePreview == true)
-            voice?.press(alreadyHeld: alreadyHeld, classic: engine.settings.voice == "dictation",
-                         livePreview: engine.settings.voicePreview != false,
-                         fastPreview: engine.settings.voiceFastPreview != false, dictionary: {
-                let words = engine.settings.voiceDictionary == false ? [:] : (try? Lexicon.shared.load().words) ?? [:]
-                return VoiceText(words: words, questionMark: engine.settings.punctuation["?"] ?? "?")
-            }, valid: { [weak self] in
-                self?.hasInput == false && app == NSWorkspace.shared.frontmostApplication?.processIdentifier
-            }, preview: { partial in
-                draft.preview(partial)
-            }, discard: { draft.discard() }, insert: { [weak self] text in
-                guard let self else { draft.discard(); return false }
-                self.recent = nil
-                return draft.commit(text)
-            })
+            guard !hasInput, !IsSecureEventInputEnabled() else { return }
+            Self.beginRecording(self, client: client, alreadyHeld:alreadyHeld)
         }
+    }
+
+    private static func beginRecording(_ owner: Controller, client: IMKTextInput, alreadyHeld: Bool) {
+        var draft: VoiceComposition?
+        guard !recorder.listeningForKeys, !IsSecureEventInputEnabled() else { return }
+        guard let app = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        let terminal = VoiceText.isTerminal(client.bundleIdentifier())
+        let token = owner.session
+        recorder.press(alreadyHeld: alreadyHeld, hasTarget: { [weak owner] in
+            guard let owner, active === owner, owner.belongsToFrontApp else { return false }
+            let candidate = VoiceComposition(client, inline: !terminal && engine.settings.voiceInlinePreview == true)
+            guard candidate.hasTarget else { return false }
+            draft = candidate
+            return true
+        },
+                       startSound: engine.settings.voiceStartSound != false, classic: engine.settings.voice == "dictation",
+                       livePreview: engine.settings.voicePreview != false,
+                       fastPreview: engine.settings.voiceFastPreview != false, dictionary: {
+            if VoiceHistory.shared.visible { VoiceHistory.shared.close() }
+            let words = engine.settings.voiceDictionary == false ? [:] : (try? Lexicon.shared.load().words) ?? [:]
+            return VoiceText(words: words, questionMark: engine.settings.punctuation["?"] ?? "?")
+        }, valid: { [weak owner] in
+            !IsSecureEventInputEnabled() && app == NSWorkspace.shared.frontmostApplication?.processIdentifier &&
+            owner?.session == token && owner?.hasInput == false && (draft?.isCurrentSelection ?? true)
+        }, accept: { VoiceText.canInsert($0, terminal: terminal) }, preview: { partial in
+            if draft?.hasTarget == true { draft?.preview(partial) }
+        }, discard: { draft?.discard() }, insert: { [weak owner] text in
+            guard let owner, active === owner, owner.belongsToFrontApp, let draft else { return false }
+            return owner.sendVoice(text, draft:draft)
+        })
     }
 
     override func recognizedEvents(_ sender: Any!) -> Int {
@@ -369,7 +439,12 @@ private extension ComposingText {
         MainActor.assumeIsolated {
             optionTimer?.invalidate()
             optionTimer = nil
-            voice?.cancel()
+            if Self.active === self {
+                Self.active = nil
+                Self.recorder.release()
+            }
+            session = UUID()
+            target = nil
             recent = nil
             lastKana = nil
         }
@@ -484,7 +559,11 @@ private extension ComposingText {
         }
         guard event.type == .keyDown else { return false }
         _ = gesture.update(event.modifierFlags, keyDown: true)
-        if voice?.cancel() == true && event.keyCode == 53 { return true }
+        if VoiceHistory.shared.handle(event) { return true }
+        if Self.recorder.finalizing && event.keyCode != 53 {
+            // A keystroke after release invalidates the destination, not the transcript.
+            session = UUID()
+        } else if Self.recorder.cancel() && event.keyCode == 53 { return true }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let shortcut = event.charactersIgnoringModifiers?.lowercased()
         if hasInput, navigatePredictions(event,client,modifiers,shortcut) { return true }
@@ -732,7 +811,7 @@ if let mode = CommandLine.arguments.dropFirst().first, ["--setup", "--register-i
     let server = IMKServer(name: Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String, bundleIdentifier: Bundle.main.bundleIdentifier!)!
     if #available(macOS 26, *) {
         let settings = Settings.load()
-        if settings.voice != "off", settings.voiceFromABC != false { VoiceWake.start() }
+        if settings.voice != "off" { Controller.startHistory() }
     }
     withExtendedLifetime(server) { app.run() }
 }

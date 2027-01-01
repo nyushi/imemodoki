@@ -2,47 +2,98 @@ import AppKit
 import Carbon
 
 // Only sample modifier state and the number of key-down events, never key contents.
-struct LeftOptionHold {
+struct VoiceOptionHold {
     private var started: TimeInterval?
     private var count: UInt32 = 0
     private var owner: pid_t = 0
     private var blocked = false
+    private var side: UInt64 = 0
+
+    func matches(_ flags: CGEventFlags) -> Bool {
+        flags.contains(.maskAlternate) && side != 0 && flags.rawValue & 0x60 == side
+    }
 
     mutating func sample(flags: CGEventFlags, time: TimeInterval, keys: UInt32, app: pid_t, eligible: Bool) -> Bool {
         guard flags.contains(.maskAlternate) else {
-            self = LeftOptionHold()
+            self = VoiceOptionHold()
             return false
         }
         // NX_DEVICELALTKEYMASK and NX_DEVICERALTKEYMASK.
-        guard !blocked, flags.rawValue & 0x60 == 0x20,
+        let pressed = flags.rawValue & 0x60
+        guard !blocked, pressed == 0x20 || pressed == 0x40,
               flags.intersection([.maskControl, .maskShift, .maskCommand, .maskSecondaryFn]).isEmpty,
               eligible, app > 0 else {
             blocked = true
             return false
         }
         guard let started else {
+            side = pressed
             self.started = time
             count = keys
             owner = app
             return false
         }
-        guard count == keys, owner == app else { blocked = true; return false }
+        guard matches(flags), count == keys, owner == app else { blocked = true; return false }
         guard time - started >= 0.3 else { return false }
         blocked = true
         return true
     }
 }
 
+struct OptionDoubleTap {
+    private var down: TimeInterval?
+    private var previous: TimeInterval?
+    private var side: UInt64 = 0
+    private var count: UInt32 = 0
+    private var owner: pid_t = 0
+    private var blocked = false
+
+    mutating func sample(flags: CGEventFlags, time: TimeInterval, keys: UInt32, app: pid_t, eligible: Bool) -> Bool {
+        let pressed = flags.contains(.maskAlternate)
+        let key = flags.rawValue & 0x60
+        if !eligible || app <= 0 || !flags.intersection([.maskControl,.maskCommand,.maskShift,.maskSecondaryFn]).isEmpty ||
+            (pressed && key != 0x20 && key != 0x40) || (down != nil && (keys != count || app != owner || (pressed && key != side))) {
+            previous = nil
+            down = nil
+            blocked = pressed
+            return false
+        }
+        if !pressed {
+            blocked = false
+            guard let start = down else { return false }
+            down = nil
+            guard time - start < 0.27 else { previous = nil; return false }
+            if let first = previous, time - first <= 0.45 { previous = nil; return true }
+            previous = time
+        } else if !blocked && down == nil {
+            if key != side || keys != count || app != owner { previous = nil }
+            down = time
+            side = key
+            count = keys
+            owner = app
+        }
+        return false
+    }
+}
+
 @MainActor enum VoiceWake {
-    private static var hold = LeftOptionHold()
+    private static var hold = VoiceOptionHold()
     private static var pending: (app: pid_t, keys: UInt32, deadline: TimeInterval)?
     private static var tracking = false
 
-    static func start() {
-        let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+    private static var taps = OptionDoubleTap()
+    private static var allowABC = true
+    private static var onHistory: () -> Void = {}
+    private static var onNoClient: () -> Void = {}
+
+    static func start(fromABC: Bool, history: @escaping () -> Void, noClient: @escaping () -> Void) {
+        allowABC = fromABC
+        onHistory = history
+        onNoClient = noClient
+        let timer = Timer(timeInterval: 0.03, repeats: true) { _ in
             MainActor.assumeIsolated { poll() }
         }
-        timer.tolerance = 0.01
+        timer.tolerance = 0.005
         RunLoop.main.add(timer, forMode: .common)
     }
 
@@ -54,25 +105,31 @@ struct LeftOptionHold {
 
     private static func poll() {
         let flags = CGEventSource.flagsState(.combinedSessionState)
-        if !flags.contains(.maskAlternate) {
-            if tracking {
-                hold = LeftOptionHold()
-                pending = nil
-                tracking = false
-            }
+        let pressed = flags.contains(.maskAlternate)
+        guard pressed || tracking else { return }
+        let time = now, pid = app, count = keys
+        let eligible = !IsSecureEventInputEnabled()
+        let tapped = taps.sample(flags:flags, time:time, keys:count, app:pid, eligible:eligible)
+        tracking = pressed
+        if !pressed {
+            hold = VoiceOptionHold()
+            pending = nil
+            if tapped, isABC() || InputSourceSetup.currentID() == InputSourceSetup.identifier { onHistory() }
             return
         }
-        let first = !tracking
-        tracking = true
-        if first && !isABC() {
-            _ = hold.sample(flags: flags, time: now, keys: 0, app: 0, eligible: false)
-            return
+        guard hold.sample(flags:flags, time:time, keys:count, app:pid, eligible:eligible) else { return }
+        let abc = isABC()
+        guard abc ? allowABC : InputSourceSetup.currentID() == InputSourceSetup.identifier else { return }
+        pending = (pid, count, time + 1.5)
+        if abc {
+            guard let source = InputSourceSetup.sources(enabledOnly:true).first,
+                  TISSelectInputSource(source) == noErr else { pending = nil; return }
         }
-        guard hold.sample(flags: flags, time: now, keys: keys, app: app, eligible: !IsSecureEventInputEnabled()),
-              isABC(), let source = InputSourceSetup.sources(enabledOnly: true).first else { return }
-        // Selection can synchronously activate the input controller.
-        pending = (app, keys, now + 1.5)
-        if TISSelectInputSource(source) != noErr { pending = nil }
+        // A window without a text client may never activate an IMK controller.
+        DispatchQueue.main.asyncAfter(deadline:.now() + (abc ? 0.5 : 0.16)) {
+            guard pending?.deadline == time + 1.5, consume() else { return }
+            onNoClient()
+        }
     }
 
     private static func isABC() -> Bool {
@@ -84,6 +141,6 @@ struct LeftOptionHold {
         pending = nil
         return request.app == app && request.keys == keys && now <= request.deadline &&
             !IsSecureEventInputEnabled() && VoiceInput.modifiers == .option &&
-            CGEventSource.flagsState(.combinedSessionState).rawValue & 0x60 == 0x20
+            hold.matches(CGEventSource.flagsState(.combinedSessionState))
     }
 }

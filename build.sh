@@ -3,14 +3,15 @@ set -euo pipefail
 cd "$(dirname "$0")"
 # SwiftPM can otherwise stamp the deployment target as the linked SDK.
 sdk=$(xcrun --sdk macosx --show-sdk-version)
-swift build -c release -Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker "$sdk"
-bin=$(swift build -c release --show-bin-path)
+swift build -c release --only-use-versions-from-resolved-file -Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker "$sdk"
+bin=$(swift build -c release --only-use-versions-from-resolved-file --show-bin-path)
 stage=$(mktemp -d)
 app="$stage/Imemodoki.app"
 mkdir -p "$app/Contents/"{MacOS,Resources}
 cp Info.plist "$app/Contents/"
 cp "$bin/Imemodoki" "$app/Contents/MacOS/"
 xcrun strip -S -x "$app/Contents/MacOS/Imemodoki"
+cp Resources/VoiceStart.wav Resources/VoiceNoTarget.wav "$app/Contents/Resources/"
 ./scripts/notices.sh > "$app/Contents/Resources/ThirdPartyNotices.txt"
 for bundle in "$bin"/*.bundle; do
     ditto "$bundle" "$app/Contents/Resources/$(basename "$bundle")"

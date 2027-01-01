@@ -18,7 +18,7 @@ cask "imemodoki" do
       "$HOME/Library/Input Methods/Imemodoki.app/Contents/MacOS/Imemodoki" --setup
     For future updates with setup included, use: brew imemodoki-update
     Finish composing before upgrading. Switch input sources before uninstalling.
-    On macOS 26+, hold either Option key for Japanese dictation. In ABC, hold left Option.
+    On macOS 26+, hold either Option key for Japanese dictation, including in ABC.
     Microphone permission may be requested again after upgrades.
     The optional MCP server uses stdio and does not listen on a network port.
   EOS

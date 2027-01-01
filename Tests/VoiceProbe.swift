@@ -29,6 +29,14 @@ import AppKit
         guard #available(macOS 26, *) else { return }
         _ = NSApplication.shared
         checkKeys()
+        // Releasing Option before the first tap must not block subsequent dictation.
+        for classic in [false, true] {
+            let (empty, writer) = AsyncStream.makeStream(of: AVAudioPCMBuffer.self)
+            writer.finish()
+            let result = try await JapaneseSpeech.transcribe(empty, classic: classic, fastPreview: true)
+            precondition(result.isEmpty)
+        }
+        print("PASS empty recording")
         let rules = VoiceText(words: ["いめもどき":["Imemodoki"], "すらっく":["Slack"], "かいしゃ":["会社","会者"], "おつ":["お疲れ"]])
         precondition(rules.apply("  明日 GitHub Actions を午後 3 時に ") == "明日GitHub Actionsを午後3時に")
         precondition(rules.apply("スラックでいめもどきを使う") == "SlackでImemodokiを使う")
@@ -60,7 +68,7 @@ import AppKit
                         if live == 0 { print("first live", Date().timeIntervalSince(start), value) }
                         let clean = VoiceText.clean(value)
                         if !clean.isEmpty {
-                            precondition(hud.visiblePartial == clean.replacingOccurrences(of: "\n", with: " "))
+                            precondition(hud.visiblePartial == VoiceText.visible(clean))
                             live += 1
                         }
                     }
@@ -83,7 +91,7 @@ import AppKit
             sink.finish()
             let text = try await task.value
             hud.showCommitted(text)
-            precondition(hud.visiblePartial == text)
+            precondition(hud.visiblePartial == VoiceText.visible(text))
             print("release to final", Date().timeIntervalSince(release))
             try await Task.sleep(for: .milliseconds(800))
             precondition(hud.visiblePartial == nil)

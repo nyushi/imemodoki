@@ -4,8 +4,8 @@
 <key>CFBundleName</key><string>Imemodoki</string>
 <key>CFBundleExecutable</key><string>Imemodoki</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>4</string>
-<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>左右いずれかのOptionを長押ししたときに、日本語の音声をこのMacで文字に変換します。</string>
