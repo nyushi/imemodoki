@@ -75,7 +75,7 @@ private final class HistoryWindow: NSPanel {
         if insert() { return true }
         if !enabled { temporary = entry }
         selected = entry.id
-        notice = "入力を確認できません。入力欄を選んで再入力するか、コピーしてください。"
+        notice = "Couldn’t confirm insertion. Select a text field to insert again, or copy."
         open()
         return false
     }
@@ -84,7 +84,7 @@ private final class HistoryWindow: NSPanel {
         let item = log.items.first(where: { $0.text == text }) ?? VoiceLog.Item(text:text,date:Date())
         if !enabled { temporary = item }
         selected = item.id
-        notice = "入力結果を確認できませんでした。重複しないよう入力欄を確認してください。"
+        notice = "Insertion not confirmed. Check for duplicate text before retrying."
         open()
     }
     func toggle() {
@@ -108,14 +108,26 @@ private final class HistoryWindow: NSPanel {
             w.isOpaque = false
             w.backgroundColor = .clear
             w.hasShadow = true
-            w.setAccessibilityLabel("音声入力履歴")
+            w.setAccessibilityLabel("Voice History")
             let host = NSHostingView(rootView: HistoryView(model:self))
             if #available(macOS 26, *) {
                 let glass = NSGlassEffectView(frame:w.contentView!.bounds)
                 glass.cornerRadius = 24
                 glass.contentView = host
                 w.contentView = glass
-            } else { w.contentView = host }
+            } else {
+                let effect = NSVisualEffectView(frame:w.contentView!.bounds)
+                effect.material = .popover
+                effect.blendingMode = .behindWindow
+                effect.state = .active
+                effect.wantsLayer = true
+                effect.layer?.cornerRadius = 16
+                effect.layer?.masksToBounds = true
+                host.frame = effect.bounds
+                host.autoresizingMask = [.width,.height]
+                effect.addSubview(host)
+                w.contentView = effect
+            }
             window = w
         }
         if let frame = NSScreen.main?.visibleFrame {
@@ -138,7 +150,7 @@ private final class HistoryWindow: NSPanel {
     func insert() {
         guard let item = current, !IsSecureEventInputEnabled() else { return }
         if retry?(item.text) == true { close() }
-        else { notice = "入力欄をクリックしてから Enter を押してください。コピーもできます。" }
+        else { notice = "Select a text field, then press Return. You can also copy." }
     }
     func remove() {
         guard let id = selected, let index = entries.firstIndex(where:{ $0.id == id }) else { return }
@@ -183,22 +195,22 @@ private struct HistoryView: View {
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
             HStack {
-                Label(model.settings ? "履歴の設定" : "音声入力履歴",systemImage:"waveform").font(.headline)
+                Text(model.settings ? "Voice History Settings" : "Voice History").font(.headline)
                 Spacer()
                 Button { model.settings.toggle() } label: {
                     Image(systemName:model.settings ? "chevron.backward" : "gearshape")
-                }.help(model.settings ? "戻る" : "設定")
-                Button { model.close() } label: { Image(systemName:"xmark") }.help("閉じる（Esc）")
+                }.help(model.settings ? "Back" : "Settings")
+                Button { model.close() } label: { Image(systemName:"xmark") }.help("Close (Esc)")
             }.buttonStyle(.borderless)
             if model.settings {
-                Toggle("認識結果をメモリに保持",isOn:$model.enabled).toggleStyle(.switch)
-                Stepper("最大 \(model.limit) 件",value:$model.limit,in:1...100)
-                Picker("保持時間",selection:$model.minutes) {
-                    ForEach([5,15,30,60,180,360],id:\.self) { Text("\($0) 分").tag($0) }
+                Toggle("Keep Transcripts in Memory",isOn:$model.enabled).toggleStyle(.switch)
+                Stepper("Limit: \(model.limit) entries",value:$model.limit,in:1...100)
+                Picker("Retention",selection:$model.minutes) {
+                    ForEach([5,15,30,60,180,360],id:\.self) { Text("\($0) min").tag($0) }
                 }
-                Text("音声は保存しません。履歴は IME の終了時、または保持をオフにすると消去されます。").foregroundStyle(.secondary)
+                Text("Audio is never saved. History clears when the IME quits or retention is disabled.").foregroundStyle(.secondary)
                 Spacer()
-                Button(confirm ? "すべて削除してよいですか？" : "履歴をすべて削除",role:.destructive) {
+                Button(confirm ? "Confirm Clear All" : "Clear History…",role:.destructive) {
                     if confirm { model.clear(); confirm = false } else { confirm = true }
                 }.disabled(model.entries.isEmpty)
             } else {
@@ -207,7 +219,7 @@ private struct HistoryView: View {
                 }
                 if model.entries.isEmpty {
                     Spacer()
-                    Text(model.enabled ? "音声入力の履歴はありません" : "履歴はオフです").foregroundStyle(.secondary).frame(maxWidth:.infinity)
+                    Text(model.enabled ? "No transcriptions" : "History is off").foregroundStyle(.secondary).frame(maxWidth:.infinity)
                     Spacer()
                 } else {
                     ScrollViewReader { proxy in
@@ -228,10 +240,10 @@ private struct HistoryView: View {
                     }
                 }
                 HStack {
-                    Button("削除  ⌃D") { model.remove() }
+                    Button("Delete  ⌃D") { model.remove() }
                     Spacer()
-                    Button("コピー  ⌘C") { model.copy() }
-                    Button("再入力  ↵") { model.insert() }.buttonStyle(.borderedProminent)
+                    Button("Copy  ⌘C") { model.copy() }
+                    Button("Insert  ↩") { model.insert() }.buttonStyle(.borderedProminent)
                 }.disabled(model.current == nil)
             }
         }.padding(20).frame(width:520,height:370)

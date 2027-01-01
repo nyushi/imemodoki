@@ -18,14 +18,14 @@ struct AgentView: View {
     var body: some View {
         VStack(spacing:14) {
             HStack {
-                Label("AI・統計",systemImage:"chart.bar.xaxis").font(.title2.bold())
+                Text("Analytics").font(.title2.weight(.semibold))
                 Spacer()
-                Button("更新",systemImage:"arrow.clockwise") { reload() }
+                Button("Refresh",systemImage:"arrow.clockwise") { reload() }.labelStyle(.iconOnly).help("Refresh")
             }
-            Picker("表示",selection:$tab) {
-                Text("統計").tag(0)
-                Text("AI提案  \(list.filter { $0.status == "pending" }.count)").tag(1)
-                Text("設定と権限").tag(2)
+            Picker("View",selection:$tab) {
+                Text("Overview").tag(0)
+                Text("Proposals (\(list.filter { $0.status == "pending" }.count))").tag(1)
+                Text("Privacy").tag(2)
             }.labelsHidden().pickerStyle(.segmented)
             Group {
                 if tab == 0 { dashboard }
@@ -33,18 +33,18 @@ struct AgentView: View {
                 else { settings }
             }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
             HStack {
-                Text(error.isEmpty ? "このMacで集計・保存" : error)
+                Text(error.isEmpty ? "Stored on this Mac" : error)
                     .foregroundStyle(error.isEmpty ? Color.secondary : Color.red).font(.callout)
                 Spacer()
-                Button("完了") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }.frame(width:534,height:490).padding(20)
         .onAppear { reload() }
         .onChange(of:days) { _,_ in reload() }
-        .alert("統計をすべて削除しますか？",isPresented:$clear) {
-            Button("削除",role:.destructive) { perform { try stats.clear() } }
-            Button("キャンセル",role:.cancel) {}
-        } message: { Text("辞書と学習データ、AI提案は残ります。統計は元に戻せません。") }
+        .alert("Delete all statistics?",isPresented:$clear) {
+            Button("Delete",role:.destructive) { perform { try stats.clear() } }
+            Button("Cancel",role:.cancel) {}
+        } message: { Text("This can’t be undone. Dictionary entries, learned preferences and AI proposals will remain.") }
     }
 
     func metric(_ title:String,_ key:String,rate:Bool = false) -> some View {
@@ -59,46 +59,46 @@ struct AgentView: View {
     var dashboard: some View {
         VStack(alignment:.leading,spacing:12) {
             HStack {
-                Label(cfg.collect ? "集計中" : "集計オフ",systemImage:cfg.collect ? "circle.fill" : "pause.circle")
+                Label(cfg.collect ? "Collecting" : "Collection Off",systemImage:cfg.collect ? "circle.fill" : "pause.circle")
                     .foregroundStyle(cfg.collect ? Color.green : .secondary)
                 Spacer()
-                Picker("期間",selection:$days) {
-                    ForEach([1,7,30,90],id:\.self) { Text("直近\($0)日").tag($0) }
-                }.frame(width:150)
+                Picker("Period",selection:$days) {
+                    ForEach([1,7,30,90],id:\.self) { Text("Last \($0) days").tag($0) }
+                }.frame(width:168)
             }
-            HStack { metric("確定","commits"); metric("第一候補採用率","firstRate",rate:true); metric("予測採用率","predictionRate",rate:true) }
-            HStack { metric("候補移動","candidateMoves"); metric("文節調整","segmentEdits"); metric("確定取り消し","undos") }
+            HStack { metric("Commits","commits"); metric("Top Candidate","firstRate",rate:true); metric("Prediction Use","predictionRate",rate:true) }
+            HStack { metric("Candidate Moves","candidateMoves"); metric("Segment Edits","segmentEdits"); metric("Undos","undos") }
             Divider()
-            Text("追加操作の多い読み").font(.headline)
+            Text("Readings with Most Extra Actions").font(.headline)
             if ranking.isEmpty {
-                Text(cfg.terms ? "対象の集計データがありません。" : "読み別の集計はオフです。").foregroundStyle(.secondary)
-                Button("設定と権限を開く") { tab = 2 }
+                Text(cfg.terms ? "No matching statistics." : "Reading statistics are off.").foregroundStyle(.secondary)
+                Button("Privacy Settings") { tab = 2 }
             } else {
                 ScrollView {
                     ForEach(ranking.indices,id:\.self) { i in
                         HStack {
                             Text(ranking[i]["reading"] as? String ?? "")
                             Spacer()
-                            Text("\(ranking[i]["extraActions"] as? Int ?? 0) 回").monospacedDigit()
+                            Text("\(ranking[i]["extraActions"] as? Int ?? 0)").monospacedDigit()
                         }.padding(.vertical,3)
                     }
                 }
             }
             Spacer()
-            Text("追加操作は候補移動・文節調整・確定取り消し・再変換の合計です。")
+            Text("Extra actions: candidate moves, segment edits, undos and reconversions.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
     var proposals: some View {
         VStack(alignment:.leading,spacing:12) {
-            Picker("表示",selection:$filter) {
-                Text("確認待ち").tag("pending"); Text("承認済み").tag("approved"); Text("却下済み").tag("rejected")
+            Picker("View",selection:$filter) {
+                Text("Pending").tag("pending"); Text("Approved").tag("approved"); Text("Rejected").tag("rejected")
             }.pickerStyle(.segmented).labelsHidden()
-            Text("承認した語は既存の登録語の後に追加します。出典はAIの申告です。")
+            Text("Approved words are added after existing custom entries. Sources are reported by AI.")
                 .font(.callout).foregroundStyle(.secondary)
             let items = list.filter { $0.status == filter }
             if items.isEmpty {
-                ContentUnavailableView("該当する提案はありません",systemImage:"tray")
+                ContentUnavailableView("No Proposals",systemImage:"tray")
             } else {
                 ScrollView {
                     LazyVStack {
@@ -110,12 +110,12 @@ struct AgentView: View {
                                 }
                                 Spacer()
                                 if filter == "pending" {
-                                    Button("却下") { review(p,"reject") }
-                                    Button("承認") { review(p,"approve") }.buttonStyle(.borderedProminent)
+                                    Button("Reject") { review(p,"reject") }
+                                    Button("Approve") { review(p,"approve") }.buttonStyle(.borderedProminent)
                                 } else if filter == "approved" {
-                                    Button("登録を取り消す") { review(p,"undo") }
+                                    Button("Undo Approval") { review(p,"undo") }
                                 } else {
-                                    Button("再提案を許可") { review(p,"forget") }
+                                    Button("Allow Again") { review(p,"forget") }
                                 }
                             }.padding(.vertical,5)
                             Divider()
@@ -140,31 +140,31 @@ struct AgentView: View {
         ScrollView {
             VStack(alignment:.leading,spacing:10) {
                 HStack {
-                    Toggle("統計を集計",isOn:binding(\.collect))
+                    Toggle("Collect Statistics",isOn:binding(\.collect))
                     Spacer()
-                    Picker("保持期間",selection:binding(\.keepDays)) {
-                        ForEach([7,14,30,60,90],id:\.self) { Text("\($0)日").tag($0) }
-                    }.frame(width:150)
+                    Picker("Retention",selection:binding(\.keepDays)) {
+                        ForEach([7,14,30,60,90],id:\.self) { Text("\($0) days").tag($0) }
+                    }.frame(width:168)
                 }
-                Toggle("読みと確定した短い単語を集計",isOn:binding(\.terms))
-                Toggle("アプリ別に集計（Bundle ID）",isOn:binding(\.apps))
+                Toggle("Include Readings and Short Committed Words",isOn:binding(\.terms))
+                Toggle("Include Apps (Bundle ID)",isOn:binding(\.apps))
                 HStack {
-                    TextField("除外するBundle IDをカンマ区切りで入力",text:$excluded).textFieldStyle(.roundedBorder)
-                    Button("適用") {
+                    TextField("Excluded bundle IDs (comma-separated)",text:$excluded).textFieldStyle(.roundedBorder)
+                    Button("Apply") {
                         binding(\.excluded).wrappedValue = excluded.split(separator:",").map { $0.trimmingCharacters(in:.whitespaces) }.filter { !$0.isEmpty }
                     }
                 }
-                Text("除外は今後の統計のみ対象。保持期間を短くすると期間外の統計が削除されます。")
+                Text("Exclusions affect new events only. Shortening retention deletes older statistics.")
                     .font(.caption).foregroundStyle(.secondary)
                 Divider()
-                Label("MCPからのアクセス",systemImage:"lock").font(.headline)
-                Toggle("集計結果を公開",isOn:binding(\.share))
-                Text("オンにすると、有効な内訳（読み・単語やアプリ名）も接続先AIが取得できます。")
+                Text("MCP Access").font(.headline)
+                Toggle("Share Statistics",isOn:binding(\.share))
+                Text("Connected AI can read enabled details, including readings, words and app IDs.")
                     .font(.caption).foregroundStyle(.secondary)
-                Toggle("個人辞書・学習・固定候補の参照を許可",isOn:binding(\.dictionary))
-                Toggle("AIから単語の提案を受け付ける（承認制）",isOn:binding(\.proposals))
+                Toggle("Allow Dictionary, Learned and Pinned Candidates",isOn:binding(\.dictionary))
+                Toggle("Accept Word Proposals (Approval Required)",isOn:binding(\.proposals))
                 Divider()
-                Button("統計を全削除…",role:.destructive) { clear = true }
+                Button("Delete All Statistics…",role:.destructive) { clear = true }
             }.frame(maxWidth:.infinity,alignment:.leading).padding(4)
         }
     }
@@ -173,7 +173,7 @@ struct AgentView: View {
     }
     func perform(_ change:() throws -> Void) {
         do { try change(); reload() }
-        catch { self.error = "更新できません。再読み込みしてお試しください。" }
+        catch { self.error = "Couldn’t update. Refresh and try again." }
     }
     func reload() {
         do {
@@ -184,6 +184,6 @@ struct AgentView: View {
             summary = try stats.report(group:"summary",days:days,offset:0,limit:1,settings:cfg).first ?? [:]
             ranking = cfg.terms ? try stats.report(group:"stress",days:days,offset:0,limit:20,settings:cfg).filter { ($0["extraActions"] as? Int ?? 0) > 0 } : []
             error = ""
-        } catch { self.error = "設定または統計を読み込めません。" }
+        } catch { self.error = "Couldn’t load settings or statistics." }
     }
 }

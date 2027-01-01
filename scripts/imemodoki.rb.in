@@ -13,7 +13,7 @@ cask "imemodoki" do
   input_method "Imemodoki.app"
 
   caveats <<~EOS
-    This build is ad-hoc signed and not notarized. macOS may block first launch.
+    This build uses an Apple signing certificate but is not notarized. macOS may block first launch.
     After a direct brew install or upgrade, register and restart the IME:
       "$HOME/Library/Input Methods/Imemodoki.app/Contents/MacOS/Imemodoki" --setup
     For future updates with setup included, use: brew imemodoki-update

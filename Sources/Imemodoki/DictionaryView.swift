@@ -20,70 +20,70 @@ struct DictionaryView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("マイ辞書", systemImage: "character.book.closed.ja").font(.title2.bold())
+                Text("Dictionary").font(.title2.weight(.semibold))
                 Spacer()
-                Toggle("予測変換", isOn: Binding(get: { prediction }, set: { value in
+                Toggle("Prediction", isOn: Binding(get: { prediction }, set: { value in
                     perform { try store.update { $0.prediction = value } }
                 })).toggleStyle(.switch)
-                Toggle("選んだ候補を学習", isOn: Binding(get: { learning }, set: { value in
+                Toggle("Learn Selections", isOn: Binding(get: { learning }, set: { value in
                     perform { try store.update { $0.learning = value } }
                 })).toggleStyle(.switch)
             }
             GroupBox {
                 VStack(alignment:.leading, spacing:10) {
-                    Text(selected == nil ? "単語登録" : "登録内容を編集").font(.headline)
+                    Text(selected == nil ? "New Entry" : "Edit Entry").font(.headline)
                     HStack {
-                        TextField("読み（ひらがな）", text:$reading).focused($focus,equals:1)
-                        TextField("単語・定型文", text:$word).focused($focus,equals:2)
+                        TextField("Reading (Hiragana)", text:$reading).focused($focus,equals:1)
+                        TextField("Word or phrase", text:$word).focused($focus,equals:2)
                     }.textFieldStyle(.roundedBorder)
                     HStack {
                         Text(message).font(.callout).foregroundStyle(.secondary).lineLimit(2)
                         Spacer()
-                        Button("新規") { reset() }
-                        Button(selected == nil ? "登録" : "保存") { save() }
+                        Button("New") { reset() }
+                        Button(selected == nil ? "Add" : "Save") { save() }
                             .keyboardShortcut(.defaultAction)
                             .disabled(reading.isEmpty || word.isEmpty)
                     }
-                }.padding(10)
+                }.padding(4)
             }
             HStack {
-                TextField("読み・単語で検索", text:$search).textFieldStyle(.roundedBorder)
-                Text("\(filtered.count) 件").foregroundStyle(.secondary)
+                TextField("Search reading or word", text:$search).textFieldStyle(.roundedBorder)
+                Text("\(filtered.count) entries").foregroundStyle(.secondary)
             }
             Table(filtered, selection:$selected) {
-                TableColumn("読み", value: \.reading)
-                TableColumn("単語", value: \.word)
-                TableColumn("種類") { row in Text(row.learned ? "学習" : "登録").foregroundStyle(.secondary) }.width(60)
+                TableColumn("Reading", value: \.reading)
+                TableColumn("Word", value: \.word)
+                TableColumn("Type") { row in Text(row.learned ? "Learned" : "Custom").foregroundStyle(.secondary) }.width(76)
                 TableColumn("") { row in
                     Button { deleting = row } label: {
-                        Label("削除", systemImage: "trash").foregroundStyle(.red)
-                    }.buttonStyle(.borderless).help("「\(row.word)」を削除")
-                }.width(64)
+                        Label("Delete", systemImage: "trash").labelStyle(.iconOnly).foregroundStyle(.secondary)
+                    }.buttonStyle(.borderless).help("Delete \(row.word)")
+                }.width(32)
             }
             .onDeleteCommand { deleting = selected }
             .onChange(of:selected) { _, row in
-                if let row { reading = row.reading; word = row.word; message = row.learned ? "保存すると登録語になります" : "" }
+                if let row { reading = row.reading; word = row.word; message = row.learned ? "Saving makes this a custom entry." : "" }
             }
             HStack {
-                Button { showAgent = true } label: { Label("AI・統計…",systemImage:"chart.bar") }
-                Button { showStability = true } label: { Label("第一候補の入れ替わり防止…",systemImage:"pin") }
+                Button { showAgent = true } label: { Label("Analytics…",systemImage:"chart.bar") }
+                Button { showStability = true } label: { Label("Candidate Stability…",systemImage:"pin") }
                 Spacer()
-                Button("選択を削除", role:.destructive) { deleting = selected }.disabled(selected == nil)
-                Button("閉じる") { NSApp.terminate(nil) }.keyboardShortcut(.cancelAction)
+                Button("Delete Selected", role:.destructive) { deleting = selected }.disabled(selected == nil)
+                Button("Close") { NSApp.terminate(nil) }.keyboardShortcut(.cancelAction)
             }
         }.padding(22).frame(minWidth:540,minHeight:485)
         .sheet(isPresented:$showAgent, onDismiss:{ perform {} }) { AgentView(store:store,stats:.shared) }
         .sheet(isPresented:$showStability, onDismiss:{ perform {} }) { StabilityView(store:store) }
         .alert(item:$deleting) { row in
-            Alert(title:Text("「\(row.word)」を削除しますか？"),
-                  message:Text("読み　\(row.reading)\n" + (row.learned ? "学習した優先順位を削除します。" : "個人辞書から削除します。")),
-                  primaryButton:.destructive(Text("削除")) {
+            Alert(title:Text("Delete “\(row.word)”?"),
+                  message:Text("Reading: \(row.reading)\n" + (row.learned ? "Removes the learned preference." : "Removes this entry from your dictionary.")),
+                  primaryButton:.destructive(Text("Delete")) {
                     perform {
                         try store.save(nil, replacing:row)
                         if selected == row { reset() }
-                        message = "「\(row.word)」を削除しました"
+                        message = "Deleted “\(row.word)”"
                     }
-                  }, secondaryButton:.cancel(Text("キャンセル")))
+                  }, secondaryButton:.cancel(Text("Cancel")))
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in perform {} }
         .onAppear { perform {}; focus = reading.isEmpty ? 1 : 2 }
@@ -96,18 +96,18 @@ struct DictionaryView: View {
             rows = data.entries.sorted { ($0.reading,$0.word) < ($1.reading,$1.word) }
             learning = data.learning ?? true
             prediction = data.prediction ?? true
-        } catch { message = "辞書を更新できません。設定ファイルを確認してください。" }
+        } catch { message = "Couldn’t update dictionary. Check the settings file." }
     }
     func save() {
         let r = reading.trimmingCharacters(in:.whitespacesAndNewlines)
         let w = word.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !r.isEmpty, !w.isEmpty, r.count <= 128, w.count <= 512 else { message = "読みは1〜128字、単語は1〜512字です"; return }
+        guard !r.isEmpty, !w.isEmpty, r.count <= 128, w.count <= 512 else { message = "Reading: 1–128 characters. Word: 1–512."; return }
         let hira = Lexicon.hiragana(r)
         perform {
             try store.save(Entry(reading:hira,word:w), replacing:selected)
             reset()
             search = ""
-            message = "「\(w)」を保存しました"
+            message = "Saved “\(w)”"
         }
     }
 }
@@ -131,36 +131,36 @@ struct QuickRegistration: View {
         VStack(alignment:.leading, spacing:12) {
             Grid(alignment:.leading, horizontalSpacing:14, verticalSpacing:10) {
                 GridRow {
-                    Text("単語").fontWeight(.medium)
-                    TextField("単語・定型文", text:$word).focused($focus,equals:1)
+                    Text("Word").fontWeight(.medium)
+                    TextField("Word or phrase", text:$word).focused($focus,equals:1)
                 }
                 GridRow {
-                    Text("読み").fontWeight(.medium)
-                    TextField("ひらがな", text:$reading).focused($focus,equals:2)
+                    Text("Reading").fontWeight(.medium)
+                    TextField("Hiragana", text:$reading).focused($focus,equals:2)
                 }
             }.textFieldStyle(.roundedBorder).controlSize(.large)
             HStack {
-                Text(error.isEmpty ? "読みを確認して登録" : error)
+                Text(error.isEmpty ? "Confirm reading before saving." : error)
                     .font(.callout).foregroundStyle(error.isEmpty ? Color.secondary : Color.red)
                 Spacer()
-                Button("キャンセル", action:close).keyboardShortcut(.cancelAction)
-                Button("登録") { save() }.keyboardShortcut(.defaultAction)
+                Button("Cancel", action:close).keyboardShortcut(.cancelAction)
+                Button("Add") { save() }.keyboardShortcut(.defaultAction)
                     .disabled(word.isEmpty || reading.isEmpty)
             }
-        }.padding(18).frame(width:420,height:158)
+        }.padding(18).frame(width:440,height:166)
         .onAppear { focus = word.isEmpty && !reading.isEmpty ? 1 : 2 }
     }
     private func save() {
         let r = Lexicon.hiragana(reading.trimmingCharacters(in:.whitespacesAndNewlines))
         let w = word.trimmingCharacters(in:.whitespacesAndNewlines)
         guard (1...128).contains(r.count), (1...512).contains(w.count) else {
-            error = "読み1〜128字・単語1〜512字"
+            error = "Reading: 1–128 characters. Word: 1–512."
             return
         }
         do {
             try store.save(Entry(reading:r,word:w), replacing:nil)
             close()
-        } catch { self.error = "保存できませんでした" }
+        } catch { self.error = "Couldn’t save entry." }
     }
 }
 
@@ -171,26 +171,26 @@ struct QuickRegistration: View {
         let app = NSApplication.shared
         app.setActivationPolicy(request.quick ? .accessory : .regular)
         let menu = NSMenu()
-        let edit = NSMenu(title:"編集")
-        for (name,action,key) in [("取り消す","undo:","z"),("カット","cut:","x"),("コピー","copy:","c"),("ペースト","paste:","v"),("すべて選択","selectAll:","a")] {
+        let edit = NSMenu(title:"Edit")
+        for (name,action,key) in [("Undo","undo:","z"),("Cut","cut:","x"),("Copy","copy:","c"),("Paste","paste:","v"),("Select All","selectAll:","a")] {
             edit.addItem(withTitle:name, action:NSSelectorFromString(action), keyEquivalent:key)
         }
         let main = NSMenu()
-        main.addItem(withTitle:"辞書を閉じる", action:#selector(NSApplication.terminate(_:)),keyEquivalent:"w")
+        main.addItem(withTitle:"Close Dictionary", action:#selector(NSApplication.terminate(_:)),keyEquivalent:"w")
         let root = NSMenuItem(); menu.addItem(root); root.submenu = main
         let item = NSMenuItem(); menu.addItem(item); item.submenu = edit
         app.mainMenu = menu
         let window: NSWindow
         if request.quick {
-            let panel = NSPanel(contentRect:NSRect(x:0,y:0,width:420,height:158),
+            let panel = NSPanel(contentRect:NSRect(x:0,y:0,width:440,height:166),
                                 styleMask:[.titled,.closable], backing:.buffered, defer:false)
-            panel.title = "単語登録"
+            panel.title = "New Dictionary Entry"
             panel.isFloatingPanel = true
             panel.hidesOnDeactivate = false
             panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             panel.contentView = NSHostingView(rootView: QuickRegistration(word:request.word, reading:request.reading,
                 store:.shared, close:{ NSApp.terminate(nil) }))
-            panel.setContentSize(NSSize(width:420,height:158))
+            panel.setContentSize(NSSize(width:440,height:166))
             let rect = request.anchor
             let point = rect == .zero ? NSEvent.mouseLocation : rect.origin
             if let screen = NSScreen.screens.first(where:{ $0.frame.contains(point) }) ?? NSScreen.main {
@@ -205,7 +205,7 @@ struct QuickRegistration: View {
             let host = NSHostingController(rootView:DictionaryView(reading:"",word:""))
             host.sizingOptions = []
             window = NSWindow(contentViewController:host)
-            window.title = "Imemodoki  ·  辞書設定"
+            window.title = "Imemodoki"
             window.contentMinSize = NSSize(width:560,height:490)
             window.setContentSize(NSSize(width:650,height:520))
             window.center()

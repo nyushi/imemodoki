@@ -15,7 +15,7 @@ final class CandidatePanel {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
-        panel.setAccessibilityLabel("変換候補")
+        panel.setAccessibilityLabel("Candidates")
     }
 
     func hide() {
@@ -62,17 +62,16 @@ final class CandidatePanel {
                 .underlineColor: NSColor.controlAccentColor
             ]))
         }
-        let budget = Int((width - (prediction ? 136 : 88))/14)
-        if prediction { append("予測  ", active: false) }
+        let budget = max(2, Int((width - (prediction ? 106 : 88))/14))
         let side = max(0, (budget-reading.count)/2)
         if side > 0 { append(String(prefix.suffix(side)), active: false) }
         append(reading.count > budget ? "…" + String(reading.suffix(budget-1)) : reading, active: true)
         if side > 0 { append(String(suffix.prefix(side)), active: false) }
         let title = NSTextField(labelWithAttributedString: context)
-        title.frame = NSRect(x: 13, y: height-26, width: width-82, height: 20)
+        title.frame = NSRect(x: 13, y: height-26, width: width-(prediction ? 94 : 82), height: 20)
         view.addSubview(title)
         if prediction {
-            label(index < 0 ? "Tab で選択" : "Return で確定", NSRect(x:width-94,y:height-23,width:90,height:16),12,.secondaryLabelColor)
+            label(index < 0 ? "⇥ Select" : "↩ Commit", NSRect(x:width-94,y:height-23,width:90,height:16),12,.secondaryLabelColor)
         } else {
             label("\(index+1) / \(values.count)", NSRect(x: width-60,y: height-23,width: 56,height: 16), 12, .secondaryLabelColor)
         }
@@ -104,7 +103,7 @@ final class CandidatePanel {
         let x = max(bounds.minX, min(point.x-8, bounds.maxX-width))
         let below = point.y-height-5
         let y = below >= bounds.minY ? below : min(bounds.maxY-height, point.y+anchor.height+5)
-        panel.setAccessibilityLabel(prediction ? "予測候補" : "変換候補")
+        panel.setAccessibilityLabel(prediction ? "Predictions" : "Candidates")
         action = onSelect
         panel.setFrame(NSRect(x:x,y:y,width:width,height:height), display:false)
         panel.contentView = view

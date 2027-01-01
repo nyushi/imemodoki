@@ -11,6 +11,13 @@ tag=v$version
 archive=".build/releases/Imemodoki-$version-macOS-arm64.zip"
 cask=.build/releases/imemodoki.rb
 python3 scripts/check-archive.py "$archive"
+# Refuse an old, ad-hoc, or differently signed prepared archive before publishing.
+source scripts/release-signing.sh
+select_release_identity
+checkdir=$(mktemp -d)
+trap 'rm -rf "$checkdir"' EXIT
+ditto -x -k "$archive" "$checkdir"
+verify_release_signer "$checkdir/Imemodoki.app"
 sha=$(shasum -a 256 "$archive" | cut -d ' ' -f1)
 grep -Fq "sha256 \"$sha\"" "$cask"
 grep -Fq "version \"$version\"" "$cask"

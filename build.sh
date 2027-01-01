@@ -1,6 +1,18 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
+identity=-
+if [[ "${1:-}" == --release ]]; then
+    # Fail before building if the owner's selected certificate cannot be used.
+    source scripts/release-signing.sh
+    select_release_identity
+elif [[ -f .local/signing-identity ]]; then
+    identity=$(<.local/signing-identity)
+    if [[ ! $identity =~ ^[0-9A-Fa-f]{40}$ ]]; then
+        echo "Invalid local signing certificate fingerprint." >&2
+        exit 1
+    fi
+fi
 # SwiftPM can otherwise stamp the deployment target as the linked SDK.
 sdk=$(xcrun --sdk macosx --show-sdk-version)
 swift build -c release --only-use-versions-from-resolved-file -Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker "$sdk"
@@ -17,15 +29,6 @@ for bundle in "$bin"/*.bundle; do
     ditto "$bundle" "$app/Contents/Resources/$(basename "$bundle")"
 done
 xattr -cr "$app"
-# Never embed a personal development identity in the public archive.
-identity=-
-if [[ "${1:-}" != --release && -f .local/signing-identity ]]; then
-    identity=$(<.local/signing-identity)
-    if [[ ! $identity =~ ^[0-9A-Fa-f]{40}$ ]]; then
-        echo "Invalid local signing certificate fingerprint." >&2
-        exit 1
-    fi
-fi
 codesign --force --sign "$identity" "$app"
 codesign --verify --strict "$app"
 "$app/Contents/MacOS/Imemodoki" --convert nihongo imemodoki
@@ -37,7 +40,7 @@ if [[ "${1:-}" == --release ]]; then
     ditto -c -k --keepParent --norsrc --noextattr "$app" "$archive"
     ditto -x -k "$archive" "$stage/check"
     testapp="$stage/check/Imemodoki.app"
-    codesign --verify --strict "$testapp"
+    verify_release_signer "$testapp"
     "$testapp/Contents/MacOS/Imemodoki" --convert henkan | grep -q '変換'
     python3 scripts/check-archive.py "$archive"
     shasum -a 256 "$archive"

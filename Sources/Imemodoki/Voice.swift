@@ -198,7 +198,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         p.level = .popUpMenu
         p.hidesOnDeactivate = false
         p.isReleasedWhenClosed = false
-        p.setAccessibilityLabel("Imemodoki 音声入力")
+        p.setAccessibilityLabel("Imemodoki Voice Input")
         p.ignoresMouseEvents = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         p.backgroundColor = .clear
@@ -236,7 +236,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
             .withSymbolConfiguration(config)
         clock.isHidden = !recording && transcript.isHidden
         if !recording, transcript.isHidden { clock.stringValue = "" }
-        panel.setAccessibilityLabel("Imemodoki　" + title)
+        panel.setAccessibilityLabel("Imemodoki: " + title)
     }
     private func layoutPanel(width: CGFloat, expanded: Bool) {
         let height: CGFloat = 56
@@ -267,9 +267,9 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
     }
     private func showRecording(live: Bool) {
         layoutPanel(width: live ? 520 : 234, expanded: live)
-        status("音声入力中", icon: "waveform.circle.fill", tint: .systemRed, recording: true)
+        status("Listening…", icon: "waveform.circle.fill", tint: .systemRed, recording: true)
         clock.stringValue = "0:00"
-        transcript.stringValue = "聞き取り中…"
+        transcript.stringValue = "Listening…"
         transcript.textColor = .secondaryLabelColor
         panel.orderFrontRegardless()
         panel.display()
@@ -300,9 +300,9 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
     }
 
     func finishing() {
-        if transcript.isHidden { show("音声を変換中…"); return }
-        if transcript.stringValue == "聞き取り中…" { transcript.stringValue = "確定中…" }
-        status("確定中…", icon: "ellipsis.circle.fill", tint: .systemGray)
+        if transcript.isHidden { show("Transcribing…"); return }
+        if transcript.stringValue == "Listening…" { transcript.stringValue = "Finishing…" }
+        status("Finishing…", icon: "ellipsis.circle.fill", tint: .systemGray)
         panel.display()
     }
 
@@ -310,7 +310,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         guard !transcript.isHidden else { panel.orderOut(nil); return }
         transcript.stringValue = VoiceText.visible(value)
         transcript.textColor = .labelColor
-        status("入力しました", icon: "checkmark.circle.fill", tint: .systemGreen)
+        status("Inserted", icon: "checkmark.circle.fill", tint: .systemGreen)
         panel.display()
         let token = id
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
@@ -353,7 +353,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
             Self.warning?.play()
         }
         lastWarning = now
-        show("入力欄を選んでから、もう一度長押ししてください", brief: true, warning: true)
+        show("Select a text field, then hold Option.", brief: true, warning: true)
     }
 
     func press(alreadyHeld: Bool = false, hasTarget: @escaping () -> Bool = { true }, startSound: Bool = true, classic: Bool, livePreview: Bool = true, fastPreview: Bool = true, dictionary: @escaping () -> VoiceText = { VoiceText(words: [:]) }, valid: @escaping () -> Bool, accept: @escaping (String) -> Bool = { _ in true }, preview: @escaping (String) -> Void = { _ in },
@@ -388,23 +388,23 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
             switch AVCaptureDevice.authorizationStatus(for: .audio) {
             case .notDetermined:
                 cancel()
-                show("Imemodoki のマイク使用を許可してください", brief: true)
+                show("Microphone access required.", brief: true)
                 AVCaptureDevice.requestAccess(for: .audio) { _ in }
                 return
             case .authorized: break
             default:
                 cancel()
-                show("システム設定でマイクを許可してください", brief: true)
+                show("Allow microphone access in System Settings.", brief: true)
                 return
             }
-            show("Imemodoki　マイクを準備中…")
+            show("Preparing microphone…")
             let cue = startSound ? Self.chime : nil
             let engine = AVAudioEngine()
             let node = engine.inputNode
             let format = node.outputFormat(forBus: 0)
             guard format.channelCount > 0, format.sampleRate > 0 else {
                 cancel()
-                show("マイクを確認してください", brief: true)
+                show("Check your microphone.", brief: true)
                 return
             }
             let (stream, writer) = AsyncStream.makeStream(of: AVAudioPCMBuffer.self)
@@ -435,12 +435,12 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                 guard !IsSecureEventInputEnabled() else { cancel(); return }
                 guard accept(text) else {
                     cancel()
-                    show("端末には改行や制御文字を含む音声を入力できません", brief: true, warning: true)
+                    show("Terminal input cannot include newlines or control characters.", brief: true, warning: true)
                     return
                 }
                 guard !text.isEmpty else {
                     cancel()
-                    if text.isEmpty { show("音声を認識できませんでした", brief: true) }
+                    if text.isEmpty { show("No speech recognized.", brief: true) }
                     return
                 }
                 let allowed = valid()
@@ -456,7 +456,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
             } catch {
                 guard id == token else { return }
                 cancel()
-                show("マイクと日本語音声モデルを確認してください", brief: true)
+                show("Check your microphone and Japanese speech model.", brief: true)
             }
         }
     }
@@ -473,7 +473,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self, self.id == token, self.finalizing else { return }
             self.cancel()
-            self.show("音声認識がタイムアウトしました。もう一度お試しください", brief: true, warning: true)
+            self.show("Transcription timed out. Try again.", brief: true, warning: true)
         }
     }
 }
