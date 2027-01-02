@@ -548,6 +548,48 @@ private extension ComposingText {
         } catch { NSSound.beep() }
     }
 
+    // InputMethodKit asks for this menu whenever the system input menu draws.
+    // That makes external Login Items changes visible without a cached toggle.
+    override func menu() -> NSMenu! {
+        MainActor.assumeIsolated {
+            let current = LaunchAtLogin.presentation
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            let action: Selector?
+            switch current.action {
+            case .enable: action = #selector(enableLaunchAtLogin(_:))
+            case .disable: action = #selector(disableLaunchAtLogin(_:))
+            case nil: action = nil
+            }
+            let item = NSMenuItem(title: current.title, action: action, keyEquivalent: "")
+            item.target = self
+            item.state = current.checkmark
+            item.isEnabled = action != nil
+            menu.addItem(item)
+            if current.showSettings {
+                let settings = NSMenuItem(title: "Open Login Items Settings…",
+                                          action: #selector(openLoginItemSettings(_:)), keyEquivalent: "")
+                settings.target = self
+                menu.addItem(settings)
+            }
+            return menu
+        }
+    }
+
+    // InputMethodKit's command dictionary is not an NSMenuItem. Use explicit
+    // actions and check the latest OS status again when the command arrives.
+    @objc private func enableLaunchAtLogin(_ sender: Any?) {
+        DispatchQueue.main.async { LaunchAtLogin.set(.enable) }
+    }
+
+    @objc private func disableLaunchAtLogin(_ sender: Any?) {
+        DispatchQueue.main.async { LaunchAtLogin.set(.disable) }
+    }
+
+    @objc private func openLoginItemSettings(_ sender: Any?) {
+        DispatchQueue.main.async { LaunchAtLogin.openSettings() }
+    }
+
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         MainActor.assumeIsolated { process(event, sender) }
     }
@@ -801,6 +843,15 @@ if let mode = CommandLine.arguments.dropFirst().first, ["--setup", "--register-i
 } else if CommandLine.arguments.dropFirst().first == "--dictionary" {
     DictionaryApp().run()
 } else {
+    let serverLock: ServerRunLock
+    do {
+        let directory = URL.homeDirectory.appending(path: "Library/Application Support/Imemodoki")
+        guard let acquired = try ServerRunLock.acquire(in: directory) else { exit(0) }
+        serverLock = acquired
+    } catch {
+        FileHandle.standardError.write(Data("Imemodoki: could not acquire server lock.\n".utf8))
+        exit(1)
+    }
     Analytics.queue.async {
         if FileManager.default.fileExists(atPath:Analytics.shared.url.path),
            let state = try? Lexicon.shared.load() {
@@ -808,11 +859,15 @@ if let mode = CommandLine.arguments.dropFirst().first, ["--setup", "--register-i
         }
     }
     let app = NSApplication.shared
-    let server = IMKServer(name: Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String, bundleIdentifier: Bundle.main.bundleIdentifier!)!
+    guard let server = IMKServer(name: Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String,
+                                 bundleIdentifier: Bundle.main.bundleIdentifier!) else {
+        FileHandle.standardError.write(Data("Imemodoki: could not start input method server.\n".utf8))
+        exit(1)
+    }
     if #available(macOS 26, *) {
         let settings = Settings.load()
         if settings.voice != "off" { Controller.startHistory() }
     }
-    withExtendedLifetime(server) { app.run() }
+    withExtendedLifetime((server, serverLock)) { app.run() }
 }
 }
