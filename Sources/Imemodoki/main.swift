@@ -324,7 +324,7 @@ private extension ComposingText {
             return owner.sendVoice(text, draft: VoiceComposition(client))
         }
         VoiceWake.start(fromABC: engine.settings.voiceFromABC != false, history: {
-            guard !recorder.listeningForKeys else { return }
+            guard recorder.prepareForHistory() else { return }
             if engine.settings.voiceFromABC == false && InputSourceSetup.currentID() == "com.apple.keylayout.ABC" { return }
             if !history.visible, InputSourceSetup.currentID() == "com.apple.keylayout.ABC",
                let source = InputSourceSetup.sources(enabledOnly:true).first {
@@ -555,6 +555,12 @@ private extension ComposingText {
             let current = LaunchAtLogin.presentation
             let menu = NSMenu()
             menu.autoenablesItems = false
+            if #available(macOS 26, *), engine.settings.voice != "off" {
+                let history = NSMenuItem(title: "Voice History…", action: #selector(toggleVoiceHistory(_:)), keyEquivalent: "")
+                history.target = self
+                menu.addItem(history)
+            }
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
             let action: Selector?
             switch current.action {
             case .enable: action = #selector(enableLaunchAtLogin(_:))
@@ -588,6 +594,13 @@ private extension ComposingText {
 
     @objc private func openLoginItemSettings(_ sender: Any?) {
         DispatchQueue.main.async { LaunchAtLogin.openSettings() }
+    }
+
+    @objc private func toggleVoiceHistory(_ sender: Any?) {
+        DispatchQueue.main.async {
+            guard !IsSecureEventInputEnabled(), !Self.recorder.listeningForKeys else { return }
+            VoiceHistory.shared.toggle()
+        }
     }
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {

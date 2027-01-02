@@ -181,6 +181,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
     private var job: Task<Void, Never>?
     private var id = UUID()
     private var rollback: (() -> Void)?
+    private var partialText = ""
     private var held = false
     private var lastWarning = -Double.infinity
     var listeningForKeys: Bool { job != nil }
@@ -268,6 +269,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
     private func showRecording(live: Bool) {
         layoutPanel(width: live ? 520 : 234, expanded: live)
         status("Listening…", icon: "waveform.circle.fill", tint: .systemRed, recording: true)
+        clock.textColor = .secondaryLabelColor
         clock.stringValue = "0:00"
         transcript.stringValue = "Listening…"
         transcript.textColor = .secondaryLabelColor
@@ -285,9 +287,11 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         let token = id
         showRecording(live: live)
         let result = try await JapaneseSpeech.transcribe(stream, classic: classic, fastPreview: live && fastPreview) { [weak self] partial in
-            guard let self, self.id == token, live, !self.transcript.isHidden, valid() else { return }
+            guard let self, self.id == token, !IsSecureEventInputEnabled() else { return }
             let text = rules.apply(partial)
             guard !text.isEmpty else { return }
+            self.partialText = text
+            guard live, !self.transcript.isHidden, valid(), self.id == token else { return }
             let line = VoiceText.visible(text)
             if self.transcript.stringValue != line {
                 self.transcript.textColor = .labelColor
@@ -329,9 +333,18 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         sink?.finish()
         sink = nil
     }
+    private func failRecording(_ message: String) {
+        let partial = partialText
+        cancel()
+        guard !IsSecureEventInputEnabled() else { return }
+        if partial.isEmpty { show(message, brief: true, warning: true) }
+        else { VoiceHistory.shared.recoverPartial(partial) }
+    }
+
     @discardableResult func cancel() -> Bool {
         let active = job != nil
         guard active else { return false }
+        partialText = ""
         held = false
         id = UUID()
         job?.cancel()
@@ -360,6 +373,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                discard: @escaping () -> Void = {}, insert: @escaping (String) -> Bool) {
         guard #available(macOS 26, *) else { return }
         guard job == nil else { return }
+        partialText = ""
         rollback = discard
         held = true
         id = UUID()
@@ -416,17 +430,21 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                 guard !IsSecureEventInputEnabled(), valid(), Self.modifiers == .option else { cancel(); return }
                 cue?.currentTime = 0
                 cue?.play()
+                let limit = RecordingLimit(minutes: VoiceHistory.shared.recordingMinutes)
                 let started = ProcessInfo.processInfo.systemUptime
                 watchdog = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
                     MainActor.assumeIsolated {
                         guard let self, self.id == token, self.held else { return }
                         let elapsed = Int(ProcessInfo.processInfo.systemUptime - started)
                         let time = String(format: "%d:%02d", elapsed / 60, elapsed % 60)
-                        if self.clock.stringValue != time { self.clock.stringValue = time }
+                        if self.clock.stringValue != time {
+                            self.clock.stringValue = time
+                            if limit.warning(at: elapsed) { self.clock.textColor = .systemOrange }
+                        }
                         if IsSecureEventInputEnabled() { self.cancel(); return }
                         if !valid() || self.audio?.isRunning != true { self.release() }
                         else if !Self.modifiers.contains(.option) { self.release() }
-                        else if ProcessInfo.processInfo.systemUptime - started >= 60 { self.release() }
+                        else if limit.expired(at: elapsed) { self.release() }
                     }
                 }
                 let text = try await recognize(stream, classic: classic, live: livePreview, fastPreview: fastPreview, rules: dictionary(),
@@ -439,11 +457,12 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                     return
                 }
                 guard !text.isEmpty else {
-                    cancel()
-                    if text.isEmpty { show("No speech recognized.", brief: true) }
+                    failRecording("No speech recognized.")
                     return
                 }
+                partialText = ""
                 let allowed = valid()
+                guard id == token else { return }
                 if !allowed { rollback?() }
                 rollback = nil
                 job = nil
@@ -455,14 +474,20 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                 else { panel.orderOut(nil) }
             } catch {
                 guard id == token else { return }
-                cancel()
-                show("Check your microphone and Japanese speech model.", brief: true)
+                failRecording("Check your microphone and Japanese speech model.")
             }
         }
     }
     static var modifiers: NSEvent.ModifierFlags {
         NSEvent.modifierFlags.intersection([.option, .command, .control, .shift])
     }
+    // Global polling can observe the second key-up before the IMK gesture timer.
+    // Only retire the pending long press, never a recording or finalization.
+    func prepareForHistory() -> Bool {
+        if held && audio == nil && !Self.modifiers.contains(.option) { cancel() }
+        return job == nil
+    }
+
     func release() {
         guard held else { return }
         held = false
@@ -472,8 +497,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         let token = id
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self, self.id == token, self.finalizing else { return }
-            self.cancel()
-            self.show("Transcription timed out. Try again.", brief: true, warning: true)
+            self.failRecording("Transcription timed out. Try again.")
         }
     }
 }

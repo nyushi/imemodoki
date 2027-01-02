@@ -1,6 +1,17 @@
 import SwiftUI
 import Carbon
 
+struct RecordingLimit {
+    static let choices = [1, 2, 3, 5]
+    static let defaultMinutes = 3
+    let seconds: Int
+    init(minutes: Int) {
+        seconds = 60 * (Self.choices.contains(minutes) ? minutes : Self.defaultMinutes)
+    }
+    func warning(at elapsed: Int) -> Bool { elapsed >= seconds - 30 }
+    func expired(at elapsed: Int) -> Bool { elapsed >= seconds }
+}
+
 struct VoiceLog {
     struct Item: Identifiable {
         let id = UUID()
@@ -36,6 +47,7 @@ private final class HistoryWindow: NSPanel {
     @Published var settings = false
     @Published var enabled = UserDefaults.standard.object(forKey:"voiceHistoryEnabled") as? Bool ?? true
     @Published var limit = UserDefaults.standard.object(forKey:"voiceHistoryLimit") as? Int ?? 20
+    @Published var recordingMinutes = UserDefaults.standard.object(forKey:"voiceRecordingMinutes") as? Int ?? RecordingLimit.defaultMinutes
     @Published var minutes = UserDefaults.standard.object(forKey:"voiceHistoryMinutes") as? Int ?? 60
     var retry: ((String) -> Bool)?
     private var expiry: Timer?
@@ -46,6 +58,7 @@ private final class HistoryWindow: NSPanel {
 
     func saveSettings() {
         let d = UserDefaults.standard
+        d.set(recordingMinutes, forKey:"voiceRecordingMinutes")
         d.set(enabled, forKey:"voiceHistoryEnabled")
         d.set(limit, forKey:"voiceHistoryLimit")
         d.set(minutes, forKey:"voiceHistoryMinutes")
@@ -78,6 +91,12 @@ private final class HistoryWindow: NSPanel {
         notice = "Couldn’t confirm insertion. Select a text field to insert again, or copy."
         open()
         return false
+    }
+
+    func recoverPartial(_ text: String) {
+        guard !text.isEmpty, !IsSecureEventInputEnabled() else { return }
+        _ = deliver(text) { false }
+        notice = "Partial transcript recovered. Check the text before inserting."
     }
 
     func unconfirmed(_ text: String) {
@@ -203,6 +222,9 @@ private struct HistoryView: View {
                 Button { model.close() } label: { Image(systemName:"xmark") }.help("Close (Esc)")
             }.buttonStyle(.borderless)
             if model.settings {
+                Picker("Recording limit", selection:$model.recordingMinutes) {
+                    ForEach(RecordingLimit.choices,id:\.self) { Text("\($0) min").tag($0) }
+                }
                 Toggle("Keep Transcripts in Memory",isOn:$model.enabled).toggleStyle(.switch)
                 Stepper("Limit: \(model.limit) entries",value:$model.limit,in:1...100)
                 Picker("Retention",selection:$model.minutes) {
@@ -249,6 +271,7 @@ private struct HistoryView: View {
         }.padding(20).frame(width:520,height:370)
         .onChange(of:model.enabled) { _,_ in model.saveSettings() }
         .onChange(of:model.limit) { _,_ in model.saveSettings() }
+        .onChange(of:model.recordingMinutes) { _,_ in model.saveSettings() }
         .onChange(of:model.minutes) { _,_ in model.saveSettings() }
         .onChange(of:model.settings) { _,_ in confirm = false }
     }

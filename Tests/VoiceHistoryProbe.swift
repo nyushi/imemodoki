@@ -4,6 +4,12 @@ import Carbon
 @main struct HistoryProbe {
     @MainActor static func main() {
         _ = NSApplication.shared
+        for minutes in [0,1,2,3,5,99] {
+            let limit = RecordingLimit(minutes: minutes)
+            let end = [1,2,3,5].contains(minutes) ? minutes * 60 : 180
+            precondition(!limit.warning(at:end-31) && limit.warning(at:end-30))
+            precondition(!limit.expired(at:end-1) && limit.expired(at:end))
+        }
         let h = VoiceHistory.shared
         h.enabled = true
         h.minutes = 60
@@ -49,6 +55,15 @@ import Carbon
         precondition(!h.deliver("一時表示") { false } && h.current?.text == "一時表示" && h.log.items.isEmpty)
         h.close()
         precondition(h.entries.isEmpty)
+        h.recoverPartial("途中")
+        precondition(h.current?.text == "途中" && h.log.items.isEmpty)
+        h.close()
+        h.enabled = true
+        h.recoverPartial("復旧")
+        precondition(h.current?.text == "復旧" && h.notice.contains("Partial"))
+        h.close()
+        precondition(h.entries.count == 1)
+        print("PASS recording limits, warning, partial recovery")
         print("PASS expiry, count, order, retry, keyboard navigation, deletion, disabled, temporary recovery")
     }
 }

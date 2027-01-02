@@ -21,8 +21,10 @@ import AppKit
         let voice = VoiceInput()
         voice.press(classic: false, valid: { false }, insert: { _ in fatalError() })
         precondition(voice.listeningForKeys)
+        precondition(voice.prepareForHistory())
         voice.release()
         precondition(!voice.listeningForKeys)
+        precondition(voice.prepareForHistory())
         print("PASS Option")
     }
     @MainActor static func main() async throws {
