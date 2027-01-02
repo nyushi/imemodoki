@@ -3,6 +3,9 @@ import Carbon
 
 @main struct WakeProbe {
     @MainActor static func main() {
+        precondition(VoiceWake.modifiers([]) == [])
+        precondition(VoiceWake.modifiers(.maskAlternate) == .option)
+        precondition(VoiceWake.modifiers([.maskAlternate,.maskShift,.maskCommand,.maskControl]) == [.option,.shift,.command,.control])
         let left = CGEventFlags.maskAlternate.union(CGEventFlags(rawValue: 0x20))
         let right = CGEventFlags.maskAlternate.union(CGEventFlags(rawValue: 0x40))
         var hold = VoiceOptionHold()

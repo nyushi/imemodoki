@@ -46,9 +46,9 @@ private final class HistoryWindow: NSPanel {
     @Published private(set) var temporary: VoiceLog.Item?
     @Published var settings = false
     @Published var enabled = UserDefaults.standard.object(forKey:"voiceHistoryEnabled") as? Bool ?? true
-    @Published var limit = UserDefaults.standard.object(forKey:"voiceHistoryLimit") as? Int ?? 20
+    @Published var limit = min(100, max(1, UserDefaults.standard.object(forKey:"voiceHistoryLimit") as? Int ?? 20))
     @Published var recordingMinutes = UserDefaults.standard.object(forKey:"voiceRecordingMinutes") as? Int ?? RecordingLimit.defaultMinutes
-    @Published var minutes = UserDefaults.standard.object(forKey:"voiceHistoryMinutes") as? Int ?? 60
+    @Published var minutes = min(360, max(5, UserDefaults.standard.object(forKey:"voiceHistoryMinutes") as? Int ?? 60))
     var retry: ((String) -> Bool)?
     private var expiry: Timer?
     private var window: HistoryWindow?
@@ -93,10 +93,10 @@ private final class HistoryWindow: NSPanel {
         return false
     }
 
-    func recoverPartial(_ text: String) {
+    func recoverPartial(_ text: String, reason: String? = nil) {
         guard !text.isEmpty, !IsSecureEventInputEnabled() else { return }
         _ = deliver(text) { false }
-        notice = "Partial transcript recovered. Check the text before inserting."
+        notice = (reason.map { $0 + " " } ?? "") + "Partial transcript recovered. Check the text before inserting."
     }
 
     func unconfirmed(_ text: String) {

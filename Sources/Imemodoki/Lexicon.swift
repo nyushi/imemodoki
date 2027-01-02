@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 struct Entry: Hashable, Identifiable {
     var reading: String
@@ -53,6 +54,42 @@ struct CandidateStability: Codable {
 struct Lexicon {
     static let shared = Lexicon(url: URL.homeDirectory.appending(path: "Library/Application Support/Imemodoki/settings.json"))
     let url: URL
+    private let cache = SnapshotCache()
+    init(url: URL) { self.url = url }
+
+    /// Includes inode and nanosecond timestamps to notice atomic replacements
+    /// from dictionary/MCP helpers even when byte count is the same.
+    private struct Revision: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedS: Int
+        let modifiedNS: Int
+        let changedS: Int
+        let changedNS: Int
+        init?(_ data: stat) {
+            guard data.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { return nil }
+            device = data.st_dev
+            inode = data.st_ino
+            size = data.st_size
+            modifiedS = data.st_mtimespec.tv_sec
+            modifiedNS = data.st_mtimespec.tv_nsec
+            changedS = data.st_ctimespec.tv_sec
+            changedNS = data.st_ctimespec.tv_nsec
+        }
+    }
+
+    private final class SnapshotCache {
+        let lock = NSLock()
+        var value: (Revision, Snapshot)?
+        func clear() { lock.withLock { value = nil } }
+    }
+
+    private func revision() -> Revision? {
+        var info = stat()
+        guard fstatat(AT_FDCWD, url.path, &info, 0) == 0 else { return nil }
+        return Revision(info)
+    }
 
     struct Snapshot: Decodable {
         var words: [String:[String]] = [:]
@@ -87,8 +124,23 @@ struct Lexicon {
     }
 
     func load() throws -> Snapshot {
-        guard FileManager.default.fileExists(atPath: url.path) else { return Snapshot() }
-        return try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: url))
+        // Do not hold the cache lock while reading/decoding files. Cache only
+        // a stable revision, and always check metadata again on the next read.
+        let before = revision()
+        if let before, let existing = cache.lock.withLock({ cache.value }), existing.0 == before {
+            return existing.1
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            cache.clear()
+            return Snapshot()
+        }
+        let loaded = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: url))
+        if let before, revision() == before {
+            cache.lock.withLock { cache.value = (before, loaded) }
+        } else {
+            cache.clear()
+        }
+        return loaded
     }
 
     // Both the editor and the input method can write. Lock across read/modify/rename.
@@ -98,10 +150,14 @@ struct Lexicon {
         guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
         defer { close(fd) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw CocoaError(.fileWriteUnknown) }
-        var state = try load()
+        // Decode both the typed snapshot and unknown fields from the very
+        // same bytes, read once under the cross-process writer lock.
+        var state = Snapshot()
         var json: [String:Any] = ["delay":350, "punctuation":[",":"、",".":"。","!":"!","?":"?"]]
         if FileManager.default.fileExists(atPath: url.path) {
-            guard let object = try JSONSerialization.jsonObject(with: Data(contentsOf:url)) as? [String:Any] else {
+            let raw = try Data(contentsOf: url)
+            state = try JSONDecoder().decode(Snapshot.self, from: raw)
+            guard let object = try JSONSerialization.jsonObject(with: raw) as? [String:Any] else {
                 throw CocoaError(.fileReadCorruptFile)
             }
             json = object
@@ -123,6 +179,7 @@ struct Lexicon {
         json["learning"] = state.learning ?? true
         let data = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted,.sortedKeys,.withoutEscapingSlashes])
         try data.write(to: url, options: .atomic)
+        cache.clear()
     }
     func save(_ entry: Entry?, replacing old: Entry?) throws {
         try update { s in
@@ -183,7 +240,7 @@ struct Lexicon {
     }
 }
 
-struct AgentSettings: Codable {
+struct AgentSettings: Codable, Equatable {
     var collect = false
     var share = false
     var terms = false

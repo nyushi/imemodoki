@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 // Local stdio only. A connected agent can queue proposals but cannot grant
 // permissions, inspect the queue, approve proposals or delete dictionary entries.
@@ -137,10 +138,11 @@ import Foundation
         }
     }
     func run() {
-        while let line = readLine() {
+        var reader = MCPLineReader()
+        func handle(_ line: Data?) {
             autoreleasepool {
                 let reply:Object?
-                if line.utf8.count <= 256_000, let request = (try? JSONSerialization.jsonObject(with:Data(line.utf8))) as? Object {
+                if let line, let request = (try? JSONSerialization.jsonObject(with:line)) as? Object {
                     reply = response(request)
                 } else {
                     reply = ["jsonrpc":"2.0","id":NSNull(),"error":["code":-32700,"message":"Parse error"] as Object]
@@ -151,5 +153,52 @@ import Foundation
                 }
             }
         }
+        // Limit while reading, not after allocating an arbitrarily large line.
+        // POSIX pipe read returns available bytes immediately. Foundation's
+        // read(upToCount:) may wait for the full count on an open stdio pipe.
+        var buffer = [UInt8](repeating:0, count:32 * 1024)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(STDIN_FILENO, $0.baseAddress, $0.count) }
+            if count == 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            reader.consume(Data(buffer.prefix(count)), emit:handle)
+        }
+        reader.finish(emit:handle)
+    }
+}
+
+/// Newline-delimited stdio (including an unterminated final line at EOF).
+/// Drain oversized messages through the next newline, emit one standard error,
+/// and recover so subsequent valid requests still work in the same process.
+struct MCPLineReader {
+    let limit: Int
+    private var line = Data()
+    private var oversized = false
+
+    init(limit: Int = 256_000) { self.limit = limit }
+
+    mutating func consume(_ chunk: Data, emit: (Data?) -> Void) {
+        for byte in chunk {
+            if byte == 10 {
+                emit(oversized ? nil : line)
+                line.removeAll(keepingCapacity:true)
+                oversized = false
+            } else if !oversized {
+                if line.count < limit { line.append(byte) }
+                else {
+                    oversized = true
+                    line.removeAll(keepingCapacity:true)
+                }
+            }
+        }
+    }
+
+    mutating func finish(emit: (Data?) -> Void) {
+        if oversized || !line.isEmpty { emit(oversized ? nil : line) }
+        line.removeAll()
+        oversized = false
     }
 }

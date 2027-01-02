@@ -85,16 +85,31 @@ struct OptionDoubleTap {
     private static var allowABC = true
     private static var onHistory: () -> Void = {}
     private static var onNoClient: () -> Void = {}
+    private static var onModifiers: (NSEvent.ModifierFlags) -> Void = { _ in }
+    private static var timer: Timer?
 
-    static func start(fromABC: Bool, history: @escaping () -> Void, noClient: @escaping () -> Void) {
+    static func modifiers(_ flags: CGEventFlags) -> NSEvent.ModifierFlags {
+        var result: NSEvent.ModifierFlags = []
+        if flags.contains(.maskAlternate) { result.insert(.option) }
+        if flags.contains(.maskCommand) { result.insert(.command) }
+        if flags.contains(.maskControl) { result.insert(.control) }
+        if flags.contains(.maskShift) { result.insert(.shift) }
+        return result
+    }
+
+    static func start(fromABC: Bool, history: @escaping () -> Void, noClient: @escaping () -> Void,
+                      modifiers: @escaping (NSEvent.ModifierFlags) -> Void = { _ in }) {
         allowABC = fromABC
         onHistory = history
         onNoClient = noClient
-        let timer = Timer(timeInterval: 0.03, repeats: true) { _ in
+        onModifiers = modifiers
+        guard timer == nil else { return }
+        let pollTimer = Timer(timeInterval: 0.03, repeats: true) { _ in
             MainActor.assumeIsolated { poll() }
         }
-        timer.tolerance = 0.005
-        RunLoop.main.add(timer, forMode: .common)
+        pollTimer.tolerance = 0.005
+        timer = pollTimer
+        RunLoop.main.add(pollTimer, forMode: .common)
     }
 
     private static var keys: UInt32 {
@@ -106,6 +121,10 @@ struct OptionDoubleTap {
     private static func poll() {
         let flags = CGEventSource.flagsState(.combinedSessionState)
         let pressed = flags.contains(.maskAlternate)
+        // Reuse this sample for the currently active IMK controller instead
+        // of a second permanent 20 Hz timer. Deliver key-up before history
+        // handling, including when an IMK flagsChanged event was missed.
+        onModifiers(modifiers(flags))
         guard pressed || tracking else { return }
         let time = now, pid = app, count = keys
         let eligible = !IsSecureEventInputEnabled()

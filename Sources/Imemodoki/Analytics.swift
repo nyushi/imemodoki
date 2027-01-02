@@ -11,6 +11,17 @@ struct Usage {
     var reconversions = 0
     var predictionsShown = 0
     var predictionsAccepted = 0
+    mutating func add(_ other: Usage) {
+        commits += other.commits
+        conversions += other.conversions
+        firstAccepted += other.firstAccepted
+        candidateMoves += other.candidateMoves
+        segmentEdits += other.segmentEdits
+        undos += other.undos
+        reconversions += other.reconversions
+        predictionsShown += other.predictionsShown
+        predictionsAccepted += other.predictionsAccepted
+    }
     var values: [Int] {
         [commits, conversions, firstAccepted, candidateMoves, segmentEdits, undos,
          reconversions, predictionsShown, predictionsAccepted]
@@ -22,6 +33,7 @@ struct Analytics {
     let url: URL
     static let shared = Analytics(url: Lexicon.shared.url.deletingLastPathComponent().appending(path:"usage.sqlite3"))
     static let queue = DispatchQueue(label:"local.imemodoki.analytics",qos:.utility)
+    private static let collector = AnalyticsCollector()
     static let names = ["commits","conversions","firstAccepted","candidateMoves","segmentEdits",
                         "undos","reconversions","predictionsShown","predictionsAccepted"]
     enum Failure: Error { case storage, invalid }
@@ -74,19 +86,55 @@ struct Analytics {
         let span = CFStringTokenizerGetCurrentTokenRange(tokenizer)
         return span.location == 0 && span.length == word.utf16.count
     }
-    func record(_ use: Usage, app:String, reading:String, word:String, settings:AgentSettings) throws {
-        guard settings.collect, !app.isEmpty, !settings.excluded.contains(app),
-              !app.hasPrefix("local.ImemodokiProbe"), use.values.contains(where:{$0>0}) else { return }
-        let term = settings.terms && (1...12).contains(reading.count)
+    struct Key: Hashable {
+        let day: String
+        let app: String
+        let reading: String
+        let word: String
+        var fields: [String] { [day, app, reading, word] }
+    }
+
+    static func key(_ use: Usage, app: String, reading: String, word: String, settings: AgentSettings) -> Key? {
+        guard settings.collect, !app.isEmpty, app.utf8.count <= 512, !settings.excluded.contains(app),
+              !app.hasPrefix("local.ImemodokiProbe"), use.values.contains(where:{$0 > 0}) else { return nil }
+        let term = settings.terms && (1...12).contains(reading.count) && word.utf8.count <= 256
             && reading.allSatisfy { ("ぁ"..."ゖ").contains($0) || $0 == "ー" }
             && Self.isWord(word)
-        let keys = [Self.day(),settings.apps ? app : "",term ? reading : "",term ? word : ""]
-        let args = keys + use.values.map(String.init)
-        let sums = Self.names.map { "\($0)=\($0)+excluded.\($0)" }.joined(separator:",")
-        let marks = Array(repeating:"?",count:args.count).joined(separator:",")
+        return Key(day: Self.day(), app: settings.apps ? app : "",
+                   reading: term ? reading : "", word: term ? word : "")
+    }
+
+    func record(_ use: Usage, app:String, reading:String, word:String, settings:AgentSettings) throws {
+        guard let key = Self.key(use, app: app, reading: reading, word: word, settings: settings) else { return }
+        try recordBatch([key: use], settings: settings)
+    }
+
+    /// Queue only allowed, already-sanitized daily aggregate keys. The caller
+    /// checks collection before submitting; there is no per-keystroke work
+    /// item and no raw transcription or text buffer.
+    static func enqueue(_ use: Usage, app: String, reading: String, word: String, settings: AgentSettings) {
+        guard let key = key(use, app: app, reading: reading, word: word, settings: settings) else { return }
+        collector.submit(use, key: key, settings: settings)
+    }
+
+    fileprivate func recordBatch(_ rows: [Key: Usage], settings: AgentSettings) throws {
+        guard settings.collect, !rows.isEmpty else { return }
+        let sums = Self.names.map {"\($0)=\($0)+excluded.\($0)"}.joined(separator:",")
+        let marks = Array(repeating:"?", count: 4 + Self.names.count).joined(separator:",")
+        let cutoff = Self.day(settings.retention - 1)
         try database { db in
-            try execute(db,"DELETE FROM daily WHERE day < ?",[Self.day(settings.retention-1)])
-            try execute(db,"INSERT INTO daily VALUES (\(marks)) ON CONFLICT(day,app,reading,word) DO UPDATE SET \(sums)",args)
+            try execute(db, "BEGIN IMMEDIATE")
+            do {
+                try execute(db, "DELETE FROM daily WHERE day < ?", [cutoff])
+                for (key, use) in rows where key.day >= cutoff {
+                    try execute(db, "INSERT INTO daily VALUES (\(marks)) ON CONFLICT(day,app,reading,word) DO UPDATE SET \(sums)",
+                                key.fields + use.values.map(String.init))
+                }
+                try execute(db, "COMMIT")
+            } catch {
+                try? execute(db, "ROLLBACK")
+                throw error
+            }
         }
     }
     func report(group:String,days:Int,offset:Int,limit:Int,reading:String = "",settings:AgentSettings) throws -> [[String:Any]] {
@@ -130,5 +178,84 @@ struct Analytics {
             }
             return result
         }
+    }
+}
+
+
+/// Coalesce daily keys, not individual events. A blocked SQLite writer can
+/// retain at most one in-flight batch and one pending batch of 256 keys each.
+struct AnalyticsBatch {
+    let capacity: Int
+    private(set) var settings: AgentSettings?
+    private(set) var rows: [Analytics.Key: Usage] = [:]
+    private(set) var dropped = 0
+
+    init(capacity: Int = 256) { self.capacity = capacity }
+
+    mutating func add(_ use: Usage, key: Analytics.Key, settings: AgentSettings) {
+        guard settings.collect else { return }
+        if self.settings != settings {
+            self.settings = settings
+            rows.removeAll()
+            dropped = 0
+        }
+        if var prior = rows[key] {
+            prior.add(use)
+            rows[key] = prior
+        } else if rows.count < capacity {
+            rows[key] = use
+        } else {
+            dropped += 1
+        }
+    }
+
+    func permitted(by current: AgentSettings?) -> Bool {
+        current?.collect == true && current == settings
+    }
+}
+
+private final class AnalyticsCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = AnalyticsBatch()
+    private var scheduled = false
+
+    func submit(_ use: Usage, key: Analytics.Key, settings: AgentSettings) {
+        let start = lock.withLock {
+            pending.add(use, key: key, settings: settings)
+            if scheduled { return false }
+            scheduled = true
+            return true
+        }
+        if start { schedule() }
+    }
+
+    private func schedule() {
+        Analytics.queue.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in self?.flush() }
+    }
+
+    private func flush() {
+        let batch = lock.withLock {
+            let result = pending
+            pending = AnalyticsBatch()
+            return result
+        }
+        // If the user changed privacy settings in another process, discard
+        // the old batch rather than writing previously permitted fields.
+        if let current = try? Lexicon.shared.load().agent, batch.permitted(by: current) {
+            do {
+                try Analytics.shared.recordBatch(batch.rows, settings: current)
+                if batch.dropped > 0 { NSLog("Imemodoki: analytics batch reached its capacity; some events were skipped.") }
+            } catch {
+                NSLog("Imemodoki: analytics batch could not be saved.")
+            }
+        }
+        let more = lock.withLock {
+            if pending.rows.isEmpty {
+                scheduled = false
+                return false
+            }
+            return true
+        }
+        if more { schedule() }
     }
 }

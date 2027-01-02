@@ -29,7 +29,10 @@ private extension ComposingText {
 
 @MainActor final class Engine {
     let converter = KanaKanjiConverter()
-    private let predictor = KanaKanjiConverter()
+    private lazy var predictor = KanaKanjiConverter()
+    // The default argument otherwise parses the bundled emoji dictionary on
+    // every request. This value is immutable and shared by both converters.
+    private lazy var textReplacer = TextReplacer.withDefaultEmojiDictionary()
     let settings = Settings.load()
     let directory = URL.homeDirectory.appending(path: "Library/Application Support/Imemodoki")
     func compose(_ raw: String) -> ComposingText {
@@ -67,7 +70,7 @@ private extension ComposingText {
             let result = predictor.requestCandidates(direct(prefix), options: .withDefaultDictionary(
                 requireJapanesePrediction: true, requireEnglishPrediction: false,
                 keyboardLanguage: .ja_JP, learningType: .nothing,
-                memoryDirectoryURL: directory, sharedContainerURL: directory, metadata: nil))
+                memoryDirectoryURL: directory, sharedContainerURL: directory, textReplacer: textReplacer, metadata: nil))
             for candidate in result.mainResults {
                 add(Lexicon.hiragana(candidate.data.map(\.ruby).joined()), candidate.text)
             }
@@ -83,7 +86,7 @@ private extension ComposingText {
         let result = converter.requestCandidates(target, options: .withDefaultDictionary(
             requireJapanesePrediction: false, requireEnglishPrediction: false,
             keyboardLanguage: .ja_JP, learningType: .nothing,
-            memoryDirectoryURL: directory, sharedContainerURL: directory, metadata: nil))
+            memoryDirectoryURL: directory, sharedContainerURL: directory, textReplacer: textReplacer, metadata: nil))
         let katakana = kana.applyingTransform(.hiraganaToKatakana, reverse: false) ?? kana
         for value in result.mainResults.map(\.text) + [katakana, kana] where !value.isEmpty && !values.contains(value) {
             values.append(value)
@@ -105,11 +108,9 @@ private extension ComposingText {
     }
     private var usage = Usage()
     private func record(_ counts: Usage, _ client: IMKTextInput, reading: String = "", word: String = "") {
-        guard !IsSecureEventInputEnabled(), let app = client.bundleIdentifier(), !app.isEmpty else { return }
-        Analytics.queue.async {
-            guard let settings = try? Lexicon.shared.load().agent, settings.collect else { return }
-            try? Analytics.shared.record(counts, app:app, reading:reading, word:word, settings:settings)
-        }
+        guard !IsSecureEventInputEnabled(), let app = client.bundleIdentifier(), !app.isEmpty,
+              let settings = try? Lexicon.shared.load().agent, settings.collect else { return }
+        Analytics.enqueue(counts, app: app, reading: reading, word: word, settings: settings)
     }
     private var recent: Commit?
     private var original: String?
@@ -167,7 +168,7 @@ private extension ComposingText {
         let up = modifiers.isEmpty && event.keyCode == 126
         let cycle = active && modifiers == .control && (letter == "n" || letter == "p")
         if tab || up || down || cycle {
-            pending?.cancel()
+            cancelPending()
             let backwards = modifiers == .shift || up || (cycle && letter == "p")
             let n = suggestions.count
             let next = ((suggestionIndex ?? (backwards ? 0 : -1)) + (backwards ? -1 : 1) + n) % n
@@ -248,7 +249,11 @@ private extension ComposingText {
         if length == nil || length == remaining.count { finish(client) }
     }
     private var index = 0
-    private var pending: DispatchWorkItem?
+    private var pending: Timer?
+    private func cancelPending() {
+        pending?.invalidate()
+        pending = nil
+    }
     private let range = NSRange(location: NSNotFound, length: 0)
 
     private func mark(_ value: String, _ client: IMKTextInput) {
@@ -257,7 +262,7 @@ private extension ComposingText {
         client.setMarkedText(value, selectionRange: NSRange(location: input.isAtEndIndex ? value.utf16.count : input.convertTargetBeforeCursor.utf16.count, length: 0), replacementRange: range)
     }
     private func finish(_ client: IMKTextInput, suffix: String = "") {
-        pending?.cancel()
+        cancelPending()
         if let i = suggestionIndex {
             let completion = suggestions[i]
             input = engine.direct(completion.reading)
@@ -334,6 +339,9 @@ private extension ComposingText {
         }, noClient: {
             guard !recorder.listeningForKeys, active?.belongsToFrontApp != true else { return }
             recorder.warnNoTarget(sound: engine.settings.voiceStartSound != false)
+        }, modifiers: { flags in
+            guard let owner = active, let target = owner.target else { return }
+            owner.optionChanged(flags, target)
         })
         NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.sessionDidResignActiveNotification, object:nil, queue:.main) { _ in
             MainActor.assumeIsolated {
@@ -361,12 +369,10 @@ private extension ComposingText {
     }
 
     private var gesture = OptionGesture()
-    private var optionTimer: Timer?
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         MainActor.assumeIsolated {
-            optionTimer?.invalidate()
             guard #available(macOS 26, *), engine.settings.voice != "off",
                   let target = (sender as? IMKTextInput) ?? self.client() else { return }
             Self.active = self
@@ -378,15 +384,6 @@ private extension ComposingText {
             } else {
                 _ = gesture.update(VoiceInput.modifiers, keyDown: true)
             }
-            let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
-                MainActor.assumeIsolated {
-                    guard let self else { timer.invalidate(); return }
-                    self.optionChanged(VoiceInput.modifiers, target)
-                }
-            }
-            timer.tolerance = 0.01
-            optionTimer = timer
-            RunLoop.main.add(timer, forMode: .common)
         }
     }
 
@@ -437,8 +434,8 @@ private extension ComposingText {
     }
     override func deactivateServer(_ sender: Any!) {
         MainActor.assumeIsolated {
-            optionTimer?.invalidate()
-            optionTimer = nil
+            cancelPending()
+            popup.hide()
             if Self.active === self {
                 Self.active = nil
                 Self.recorder.release()
@@ -512,8 +509,16 @@ private extension ComposingText {
         return true
     }
 
+    // At most one management window and one quick-registration window,
+    // independently. Helpers still exit when closed and are not the server.
+    private static var dictionaryHelpers: [Bool: Process] = [:]
+
     private func dictionary(_ client: IMKTextInput, manage: Bool) {
-        pending?.cancel()
+        if let current = Self.dictionaryHelpers[manage], current.isRunning {
+            _ = NSRunningApplication(processIdentifier: current.processIdentifier)?.activate(options: [.activateIgnoringOtherApps])
+            return
+        }
+        cancelPending()
         var reading = ""
         var word = ""
         var anchor = NSRect.zero
@@ -539,12 +544,18 @@ private extension ComposingText {
         task.arguments = ["--dictionary"]
         let pipe = Pipe()
         task.standardInput = pipe
+        task.terminationHandler = { process in
+            DispatchQueue.main.async {
+                if Self.dictionaryHelpers[manage] === process { Self.dictionaryHelpers[manage] = nil }
+            }
+        }
+        defer { try? pipe.fileHandleForWriting.close() }
         do {
             let request = DictionaryRequest(quick: !manage, reading: String(reading.prefix(128)), word:word, anchor:anchor)
             let data = try JSONEncoder().encode(request)
             try task.run()
+            Self.dictionaryHelpers[manage] = task
             try pipe.fileHandleForWriting.write(contentsOf:data)
-            try pipe.fileHandleForWriting.close()
         } catch { NSSound.beep() }
     }
 
@@ -623,7 +634,7 @@ private extension ComposingText {
         let shortcut = event.charactersIgnoringModifiers?.lowercased()
         if hasInput, navigatePredictions(event,client,modifiers,shortcut) { return true }
         if modifiers == [.control,.shift], shortcut == "r" || shortcut == "d" {
-            dictionary(client, manage:shortcut == "d")
+            if !event.isARepeat { dictionary(client, manage:shortcut == "d") }
             return true
         }
         if !hasInput, modifiers == .control, event.keyCode == 44 {
@@ -657,7 +668,7 @@ private extension ComposingText {
         }
         let letter = event.charactersIgnoringModifiers?.lowercased()
         if hasInput, modifiers == .control, let letter {
-            pending?.cancel()
+            cancelPending()
             switch letter {
             case "n", "p":
                 browsing = true
@@ -720,7 +731,7 @@ private extension ComposingText {
     }
 
     private func edit(_ key: String, _ client: IMKTextInput) -> Bool {
-        pending?.cancel()
+        cancelPending()
         resetSelection()
         pendingZ = false
         beforeZ = nil
@@ -758,7 +769,7 @@ private extension ComposingText {
             if hasInput { finish(client) }
             return false
         }
-        pending?.cancel()
+        cancelPending()
         let key = event.characters ?? ""
         if pendingZ, let symbol = Symbols.prefixed(key) {
             input.deleteBackwardFromCursorPosition(count: 1)
@@ -778,7 +789,7 @@ private extension ComposingText {
             return true
         }
         if let symbol = engine.settings.punctuation[key] ?? Symbols.normal[key] {
-            if !input.isAtEndIndex && choices.isEmpty {
+            if !input.isAtEndIndex && choices.isEmpty && input.input.count < 512 {
                 input.insertAtCursorPosition(symbol, inputStyle: .direct)
                 mark(input.convertTarget, client)
             } else {
@@ -815,6 +826,9 @@ private extension ComposingText {
                 if hasInput { finish(client) }
                 return false
             }
+            // A pathological held key must not build an arbitrarily long
+            // uncommitted lattice. Commit the previous span before continuing.
+            if input.input.count >= 512 { finish(client) }
             beforeZ = key == "z" && input.isAtEndIndex ? display : nil
             input.insertAtCursorPosition(key == "-" ? "ー" : key, inputStyle: .roman2kana)
             pendingZ = key == "z" && input.convertTargetBeforeCursor.last == "z"
@@ -823,13 +837,18 @@ private extension ComposingText {
         let kana = input.convertTarget
         mark(pendingZ ? beforeZ.map { $0 + "z" } ?? kana : kana, client)
         if hasInput, input.isAtEndIndex, kana != "n", input.conversionReading.last?.isASCII == false {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.hasInput, !self.browsing, self.original == nil else { return }
-                if engine.settings.delay >= 0 { self.convert(client, step: 0) }
-                self.suggest(client)
+            let delay = TimeInterval(engine.settings.delay < 0 ? 350 : engine.settings.delay) / 1000
+            let timer = Timer(timeInterval: delay, repeats: false) { [weak self, weak client] timer in
+                MainActor.assumeIsolated {
+                    guard let self, self.pending === timer else { return }
+                    self.pending = nil
+                    guard let client, self.hasInput, !self.browsing, self.original == nil else { return }
+                    if engine.settings.delay >= 0 { self.convert(client, step: 0) }
+                    self.suggest(client)
+                }
             }
-            pending = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(engine.settings.delay < 0 ? 350 : engine.settings.delay), execute: work)
+            pending = timer
+            RunLoop.main.add(timer, forMode: .default)
         }
         return true
     }

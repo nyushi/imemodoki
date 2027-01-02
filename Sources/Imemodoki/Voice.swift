@@ -35,9 +35,9 @@ import Speech
 
 @available(macOS 26, *)
 enum JapaneseSpeech {
-    enum Failure: Error { case unavailable, format, previewUnavailable }
+    enum Failure: Error { case unavailable, format, previewUnavailable, bufferOverflow }
 
-    static func transcribe(_ audio: AsyncStream<AVAudioPCMBuffer>, classic: Bool, fastPreview: Bool, preview: @escaping @MainActor (String) -> Void = { _ in }) async throws -> String {
+    static func transcribe<S: AsyncSequence>(_ audio: S, classic: Bool, fastPreview: Bool, preview: @escaping @MainActor (String) -> Void = { _ in }) async throws -> String where S.Element == AVAudioPCMBuffer {
         let japanese = Locale(identifier: "ja_JP")
         if classic {
             let module = DictationTranscriber(locale: japanese, preset: .progressiveShortDictation)
@@ -59,111 +59,140 @@ enum JapaneseSpeech {
         return try await recognize(module, audio: audio, preview: preview) { (String($0.text.characters), $0.isFinal) }
     }
 
-    private static func recognize<M: SpeechModule>(_ module: M, audio: AsyncStream<AVAudioPCMBuffer>,
+    private static func recognize<M: SpeechModule, S: AsyncSequence>(_ module: M, audio: S,
                                                    preview: @escaping @MainActor (String) -> Void,
-                                                   fast: DictationTranscriber? = nil, text: @escaping (M.Result) -> (String, Bool)) async throws -> String {
+                                                   fast: DictationTranscriber? = nil, text: @escaping (M.Result) -> (String, Bool)) async throws -> String where S.Element == AVAudioPCMBuffer {
         guard await AssetInventory.status(forModules: [module]) != .unsupported else { throw Failure.unavailable }
         var modules: [any SpeechModule] = [module]
         if let fast { modules.append(fast) }
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules) else {
             throw fast == nil ? Failure.format : Failure.previewUnavailable
         }
+        try Task.checkCancellation()
         let analyzer = SpeechAnalyzer(modules: modules)
-        let (inputs, sink) = AsyncStream.makeStream(of: AnalyzerInput.self)
+        let queue = AudioBacklog<AnalyzerInput>()
+        let abort = JoinedCancellation { await analyzer.cancelAndFinishNow() }
+        let value: String
         do {
-            try await analyzer.start(inputSequence: inputs)
-        } catch {
-            sink.finish()
-            await analyzer.cancelAndFinishNow()
-            if fast != nil { throw Failure.previewUnavailable }
-            throw error
-        }
-        // Feed both modules from the same analyzer. Only the primary produces committed text.
-        let live = await LiveTranscript()
-        async let quick: Void = {
-            guard let fast else { return }
-            var prefix = ""
-            do {
-                for try await item in fast.results {
+            value = try await withTaskCancellationHandler {
+                do {
+                    try await analyzer.start(inputSequence: queue.values)
+                } catch {
+                    queue.finish()
+                    abort.request()
+                    await abort.wait()
                     try Task.checkCancellation()
-                    let segment = String(item.text.characters)
-                    await live.update(prefix + segment, end: item.range.end.seconds, authoritative: false, emit: preview)
-                    if item.isFinal { prefix += segment }
+                    if fast != nil { throw Failure.previewUnavailable }
+                    throw error
                 }
-            } catch {
-                // Preview is optional. Let the primary finish the utterance.
-            }
-        }()
-        async let result: String = {
-            var output = ""
-            for try await item in module.results {
-                try Task.checkCancellation()
-                let (segment, final) = text(item)
-                await live.update(output + segment, end: item.range.end.seconds, authoritative: true, emit: preview)
-                if final { output += segment }
-            }
-            return output.trimmingCharacters(in: .whitespacesAndNewlines)
-        }()
-        do {
-            var converter: AVAudioConverter?
-            var submitted = false
-            for await buffer in audio where buffer.frameLength > 0 {
-                try Task.checkCancellation()
-                if converter == nil {
-                    converter = AVAudioConverter(from: buffer.format, to: format)
-                    converter?.primeMethod = .none
+                // Feed both modules from the same analyzer. Only the primary produces committed text.
+                let live = await LiveTranscript()
+                async let quick: Void = {
+                    guard let fast else { return }
+                    var prefix = ""
+                    do {
+                        for try await item in fast.results {
+                            try Task.checkCancellation()
+                            let segment = String(item.text.characters)
+                            await live.update(prefix + segment, end: item.range.end.seconds, authoritative: false, emit: preview)
+                            if item.isFinal { prefix += segment }
+                        }
+                    } catch {
+                        // Preview is optional. Let the primary finish the utterance.
+                    }
+                }()
+                async let result: String = {
+                    var output = ""
+                    for try await item in module.results {
+                        try Task.checkCancellation()
+                        let (segment, final) = text(item)
+                        await live.update(output + segment, end: item.range.end.seconds, authoritative: true, emit: preview)
+                        if final { output += segment }
+                    }
+                    return output.trimmingCharacters(in: .whitespacesAndNewlines)
+                }()
+                do {
+                    var converter: AVAudioConverter?
+                    var submitted = false
+                    for try await buffer in audio where buffer.frameLength > 0 {
+                        try Task.checkCancellation()
+                        if converter == nil {
+                            converter = AVAudioConverter(from: buffer.format, to: format)
+                            converter?.primeMethod = .none
+                        }
+                        let capacity = ceil(Double(buffer.frameLength) * format.sampleRate / buffer.format.sampleRate)
+                        guard let converter, buffer.format == converter.inputFormat,
+                              let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(capacity) + 32)
+                        else { throw Failure.format }
+                        var sent = false
+                        let status = converter.convert(to: out, error: nil) { _, state in
+                            if sent { state.pointee = .noDataNow; return nil }
+                            sent = true
+                            state.pointee = .haveData
+                            return buffer
+                        }
+                        if status == .error { throw Failure.format }
+                        if out.frameLength > 0 {
+                            // Account for capacity, not just the currently valid frames.
+                            let planes = format.isInterleaved ? 1 : Int(format.channelCount)
+                            let bytes = Int(out.frameCapacity) * Int(format.streamDescription.pointee.mBytesPerFrame) * planes
+                            guard queue.offer(bytes: bytes, make: { AnalyzerInput(buffer: out) }) else {
+                                try Task.checkCancellation()
+                                throw Failure.bufferOverflow
+                            }
+                            submitted = true
+                        }
+                    }
+                    queue.finish()
+                    try Task.checkCancellation()
+                    // Without a first sample the analyzer has no end time to finalize.
+                    guard submitted else {
+                        abort.request()
+                        await abort.wait()
+                        return ""
+                    }
+                    try await analyzer.finalizeAndFinishThroughEndOfInput()
+                    let final = try await result
+                    await live.update(final, end: .infinity, authoritative: true, emit: preview)
+                    await quick
+                    try Task.checkCancellation()
+                    await abort.wait()
+                    return final
+                } catch {
+                    queue.finish()
+                    abort.request()
+                    await abort.wait()
+                    throw error
                 }
-                let capacity = ceil(Double(buffer.frameLength) * format.sampleRate / buffer.format.sampleRate)
-                guard let converter, buffer.format == converter.inputFormat,
-                      let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(capacity) + 32)
-                else { throw Failure.format }
-                var sent = false
-                let status = converter.convert(to: out, error: nil) { _, state in
-                    if sent { state.pointee = .noDataNow; return nil }
-                    sent = true
-                    state.pointee = .haveData
-                    return buffer
-                }
-                if status == .error { throw Failure.format }
-                if out.frameLength > 0 {
-                    sink.yield(AnalyzerInput(buffer: out))
-                    submitted = true
-                }
-            }
-            sink.finish()
-            try Task.checkCancellation()
-            // Without a first sample the analyzer has no end time to finalize.
-            guard submitted else {
-                await analyzer.cancelAndFinishNow()
-                return ""
-            }
-            try await withTaskCancellationHandler {
-                try await analyzer.finalizeAndFinishThroughEndOfInput()
             } onCancel: {
-                Task { await analyzer.cancelAndFinishNow() }
+                queue.finish()
+                abort.request()
             }
-            let final = try await result
-            await live.update(final, end: .infinity, authoritative: true, emit: preview)
-            await quick
-            return final
         } catch {
-            sink.finish()
-            await analyzer.cancelAndFinishNow()
+            await abort.wait()
             throw error
         }
+        await abort.wait()
+        return value
     }
 }
 
 // The tap's buffers belong to AVAudioEngine. Copy before returning to the audio thread.
-private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> AVAudioNodeTapBlock {
+private func capture(into backlog: AudioBacklog<AVAudioPCMBuffer>) -> AVAudioNodeTapBlock {
     { source, _ in
-        guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else { return }
-        copy.frameLength = source.frameLength
-        for (src, dst) in zip(UnsafeMutableAudioBufferListPointer(source.mutableAudioBufferList),
-                              UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)) {
-            if let a = src.mData, let b = dst.mData { memcpy(b, a, Int(src.mDataByteSize)) }
+        guard source.frameLength > 0 else { return }
+        let size = UnsafeMutableAudioBufferListPointer(source.mutableAudioBufferList)
+            .reduce(0) { $0 + Int($1.mDataByteSize) }
+        backlog.offer(bytes: size) {
+            guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else { return nil }
+            copy.frameLength = source.frameLength
+            for (src, dst) in zip(UnsafeMutableAudioBufferListPointer(source.mutableAudioBufferList),
+                                  UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)) {
+                guard let a = src.mData, let b = dst.mData, dst.mDataByteSize >= src.mDataByteSize else { return nil }
+                memcpy(b, a, Int(src.mDataByteSize))
+            }
+            return copy
         }
-        sink.yield(copy)
     }
 }
 
@@ -177,7 +206,8 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         return player
     }
     private var audio: AVAudioEngine?
-    private var sink: AsyncStream<AVAudioPCMBuffer>.Continuation?
+    private var backlog: AudioBacklog<AVAudioPCMBuffer>?
+    private var drainingToken: UUID?
     private var job: Task<Void, Never>?
     private var id = UUID()
     private var rollback: (() -> Void)?
@@ -282,8 +312,8 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
     }
 
     @available(macOS 26, *)
-    func recognize(_ stream: AsyncStream<AVAudioPCMBuffer>, classic: Bool, live: Bool, fastPreview: Bool = true, rules: VoiceText = VoiceText(words: [:]),
-                   valid: @escaping () -> Bool, preview: @escaping (String) -> Void) async throws -> String {
+    func recognize<S: AsyncSequence>(_ stream: S, classic: Bool, live: Bool, fastPreview: Bool = true, rules: VoiceText = VoiceText(words: [:]),
+                   valid: @escaping () -> Bool, preview: @escaping (String) -> Void) async throws -> String where S.Element == AVAudioPCMBuffer {
         let token = id
         showRecording(live: live)
         let result = try await JapaneseSpeech.transcribe(stream, classic: classic, fastPreview: live && fastPreview) { [weak self] partial in
@@ -330,15 +360,15 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         audio?.stop()
         audio?.inputNode.removeTap(onBus: 0)
         audio = nil
-        sink?.finish()
-        sink = nil
+        backlog?.finish()
+        backlog = nil
     }
     private func failRecording(_ message: String) {
         let partial = partialText
         cancel()
         guard !IsSecureEventInputEnabled() else { return }
         if partial.isEmpty { show(message, brief: true, warning: true) }
-        else { VoiceHistory.shared.recoverPartial(partial) }
+        else { VoiceHistory.shared.recoverPartial(partial, reason: message) }
     }
 
     @discardableResult func cancel() -> Bool {
@@ -369,10 +399,26 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         show("Select a text field, then hold Option.", brief: true, warning: true)
     }
 
+    // IMK calls may re-enter this main-actor task while retrieving focus.
+    // An old gesture must never stop or attach resources to a newer one.
+    private func canPrepare(_ token: UUID, valid: () -> Bool) -> Bool {
+        guard id == token, held, job != nil else { return false }
+        let ready = !IsSecureEventInputEnabled() && valid() && Self.modifiers == .option
+        guard id == token, held, job != nil else { return false }
+        guard ready else { cancel(); return false }
+        return true
+    }
+
     func press(alreadyHeld: Bool = false, hasTarget: @escaping () -> Bool = { true }, startSound: Bool = true, classic: Bool, livePreview: Bool = true, fastPreview: Bool = true, dictionary: @escaping () -> VoiceText = { VoiceText(words: [:]) }, valid: @escaping () -> Bool, accept: @escaping (String) -> Bool = { _ in true }, preview: @escaping (String) -> Void = { _ in },
                discard: @escaping () -> Void = {}, insert: @escaping (String) -> Bool) {
         guard #available(macOS 26, *) else { return }
         guard job == nil else { return }
+        // A cancelled OS speech task can take time to unwind. Never overlap
+        // capture/analyzer resources with the previous recording.
+        guard drainingToken == nil else {
+            show("Previous transcription is still stopping.", brief: true, warning: true)
+            return
+        }
         partialText = ""
         rollback = discard
         held = true
@@ -381,7 +427,8 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
         job = Task { [weak self] in
             if !alreadyHeld { try? await Task.sleep(for: .milliseconds(300)) }
             guard let self, self.id == token else { return }
-            guard !IsSecureEventInputEnabled(), valid(), Self.modifiers == .option else { cancel(); return }
+            defer { if self.drainingToken == token { self.drainingToken = nil } }
+            guard self.canPrepare(token, valid: valid) else { return }
             // Do not prompt for microphone access or open the input device without a target.
             // IMK can activate before the editor publishes its selection.
             var ready = hasTarget()
@@ -389,11 +436,11 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                 if ready { break }
                 try? await Task.sleep(for: .milliseconds(40))
                 guard self.id == token else { return }
-                guard !IsSecureEventInputEnabled(), valid(), Self.modifiers == .option else { cancel(); return }
+                guard self.canPrepare(token, valid: valid) else { return }
                 ready = hasTarget()
             }
             guard self.id == token else { return }
-            guard !IsSecureEventInputEnabled(), valid(), Self.modifiers == .option else { cancel(); return }
+            guard self.canPrepare(token, valid: valid) else { return }
             guard ready else {
                 cancel()
                 warnNoTarget(sound: startSound)
@@ -411,6 +458,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                 show("Allow microphone access in System Settings.", brief: true)
                 return
             }
+            drainingToken = token
             show("Preparing microphone…")
             let cue = startSound ? Self.chime : nil
             let engine = AVAudioEngine()
@@ -421,15 +469,27 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                 show("Check your microphone.", brief: true)
                 return
             }
-            let (stream, writer) = AsyncStream.makeStream(of: AVAudioPCMBuffer.self)
-            audio = engine
-            sink = writer
-            node.installTap(onBus: 0, bufferSize: 512, format: format, block: capture(into: writer))
+            guard self.canPrepare(token, valid: valid) else { return }
+            let queue = AudioBacklog<AVAudioPCMBuffer>()
+            node.installTap(onBus: 0, bufferSize: 512, format: format, block: capture(into: queue))
             do {
+                var attached = false
+                defer {
+                    if !attached {
+                        engine.stop()
+                        node.removeTap(onBus: 0)
+                        queue.finish()
+                    }
+                }
+                guard id == token, held else { return }
                 try engine.start()
-                guard !IsSecureEventInputEnabled(), valid(), Self.modifiers == .option else { cancel(); return }
+                guard self.canPrepare(token, valid: valid) else { return }
+                audio = engine
+                backlog = queue
+                attached = true
                 cue?.currentTime = 0
                 cue?.play()
+                guard id == token, held, audio === engine else { return }
                 let limit = RecordingLimit(minutes: VoiceHistory.shared.recordingMinutes)
                 let started = ProcessInfo.processInfo.systemUptime
                 watchdog = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -442,15 +502,19 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                             if limit.warning(at: elapsed) { self.clock.textColor = .systemOrange }
                         }
                         if IsSecureEventInputEnabled() { self.cancel(); return }
-                        if !valid() || self.audio?.isRunning != true { self.release() }
+                        if queue.failed { self.failRecording("Audio processing fell behind. Try again."); return }
+                        let currentTarget = valid()
+                        guard self.id == token, self.held else { return }
+                        if !currentTarget || self.audio?.isRunning != true { self.release() }
                         else if !Self.modifiers.contains(.option) { self.release() }
                         else if limit.expired(at: elapsed) { self.release() }
                     }
                 }
-                let text = try await recognize(stream, classic: classic, live: livePreview, fastPreview: fastPreview, rules: dictionary(),
+                let text = try await recognize(queue.values, classic: classic, live: livePreview, fastPreview: fastPreview, rules: dictionary(),
                                                valid: valid, preview: preview)
                 guard id == token else { return }
                 guard !IsSecureEventInputEnabled() else { cancel(); return }
+                guard !queue.failed else { failRecording("Audio processing fell behind. Try again."); return }
                 guard accept(text) else {
                     cancel()
                     show("Terminal input cannot include newlines or control characters.", brief: true, warning: true)
@@ -464,6 +528,7 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                 let allowed = valid()
                 guard id == token else { return }
                 if !allowed { rollback?() }
+                guard id == token else { return }
                 rollback = nil
                 job = nil
                 held = false
@@ -472,16 +537,19 @@ private func capture(into sink: AsyncStream<AVAudioPCMBuffer>.Continuation) -> A
                 guard id == token else { return }
                 if inserted { showCommitted(text) }
                 else { panel.orderOut(nil) }
+            } catch JapaneseSpeech.Failure.bufferOverflow {
+                guard id == token else { return }
+                failRecording("Audio processing fell behind. Try again.")
             } catch {
                 guard id == token else { return }
-                failRecording("Check your microphone and Japanese speech model.")
+                failRecording(queue.failed ? "Audio processing fell behind. Try again." : "Check your microphone and Japanese speech model.")
             }
         }
     }
     static var modifiers: NSEvent.ModifierFlags {
         NSEvent.modifierFlags.intersection([.option, .command, .control, .shift])
     }
-    // Global polling can observe the second key-up before the IMK gesture timer.
+    // Global polling or the IMK event callback can observe the second key-up first.
     // Only retire the pending long press, never a recording or finalization.
     func prepareForHistory() -> Bool {
         if held && audio == nil && !Self.modifiers.contains(.option) { cancel() }

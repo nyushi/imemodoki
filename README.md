@@ -197,6 +197,15 @@ macOS の既定のマイクと端末上の日本語音声モデルを使いま�
 マイクを使わず同じ音声で認識結果を比較するには以下を実行します。音声は実時間で処理し、入力終了前のパネル更新を検証します。数秒以上の日本語音声を使用してください。
 
 ```sh
-swiftc Sources/Imemodoki/Voice.swift Sources/Imemodoki/VoiceText.swift Sources/Imemodoki/VoiceHistory.swift Tests/VoiceProbe.swift -o /tmp/imemodoki-voice-probe
+swiftc Sources/Imemodoki/AudioBacklog.swift Sources/Imemodoki/Voice.swift Sources/Imemodoki/VoiceText.swift Sources/Imemodoki/VoiceHistory.swift Tests/VoiceProbe.swift -o /tmp/imemodoki-voice-probe
 /tmp/imemodoki-voice-probe sample.aiff
 ```
+
+
+## 長時間の常駐動作
+
+変換・予測で絵文字辞書を共用し、個人辞書はファイル更新を検知して再読込します。音声入力の Option 判定は1個の監視タイマーで行い、追加の入力監視権限は不要です。録音上限は従来どおり 1・2・3・5 分（既定3分）です。アプリ内の生音声・認識投入待ちキューはそれぞれ最大16 MiBのPCMペイロード・1024バッファに制限しています（OS / 音声モデル内部メモリは別）。処理が追いつかない場合は失敗を表示し、得られた途中結果のみ手動復旧できます。キャンセル後の認識が終了するまでは新しい録音を開始しません。
+
+任意の利用統計は0.5秒単位で同じ集計キーをまとめて保存します。収集オフのときはキューに追加しません。1バッチ最大256キー、保存待ちの1バッチのみを追加保持し、過負荷で新しい集計キーが収まらない場合はコンソールに記録して一部を省略します。保存失敗・権限変更・終了直前も未保存の集計が欠けることがあります。個人辞書、学習済み語、固定語の内容は任意に削除しません。
+
+誤操作防止のため辞書管理画面・簡易登録画面は各1プロセス、未確定入力は最大512入力単位で順次確定します。MCP はセッションごとの標準入出力接続を維持し、1行256 KB を超える要求は次の改行まで破棄してエラーを返します。
