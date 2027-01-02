@@ -79,14 +79,31 @@ private extension ComposingText {
         return Array(matches.prefix(3))
     }
 
-    func candidates(_ input: ComposingText, personal: Bool = true) -> [String] {
+    func candidates(_ input: ComposingText, personal: Bool = true, capture: (([Candidate]) -> Void)? = nil) -> [String] {
         let kana = input.conversionReading
         let target = kana == input.convertTarget ? input : direct(kana)
-        var values = personal ? ((try? Lexicon.shared.load().preferred(kana)) ?? settings.words[kana] ?? []) : []
+        let dictionary = personal ? try? Lexicon.shared.load() : nil
+        var values = personal ? (dictionary?.preferred(kana) ?? settings.words[kana] ?? []) : []
         let result = converter.requestCandidates(target, options: .withDefaultDictionary(
             requireJapanesePrediction: false, requireEnglishPrediction: false,
             keyboardLanguage: .ja_JP, learningType: .nothing,
             memoryDirectoryURL: directory, sharedContainerURL: directory, textReplacer: textReplacer, metadata: nil))
+        capture?(result.mainResults)
+        // Prefer learned words in context only when the converter also proposed
+        // that complete sentence. Never splice unrelated readings into a sentence.
+        if let dictionary, dictionary.learning != false, dictionary.learned?.isEmpty == false,
+           let first = result.mainResults.first {
+            let parts = ClauseEditor.split(first, reading: kana)
+            if parts.count > 1 {
+                let preferred = parts.map { part -> String in
+                    let stem = String(part.reading.dropLast(part.suffix.count))
+                    guard dictionary.learned?[stem] != nil, let word = dictionary.preferred(stem).first else { return part.text }
+                    return word + part.suffix
+                }.joined()
+                if preferred != first.text, !values.contains(preferred),
+                   result.mainResults.contains(where: { $0.text == preferred }) { values.append(preferred) }
+            }
+        }
         let katakana = kana.applyingTransform(.hiraganaToKatakana, reverse: false) ?? kana
         for value in result.mainResults.map(\.text) + [katakana, kana] where !value.isEmpty && !values.contains(value) {
             values.append(value)
@@ -127,8 +144,12 @@ private extension ComposingText {
     private var choices = [String]()
     private var segments: [(length: Int, text: String)] = []
     private var length: Int?
+    private var candidateData: [Candidate] = []
+    private var editor: ClauseEditor?
+    private var savedConversion: (choices: [String], index: Int, browsing: Bool, chosen: Bool)?
     private var remaining: String {
-        String(input.conversionReading.dropFirst(segments.reduce(0) { $0 + $1.length }))
+        if let editor { return editor.remaining }
+        return String(input.conversionReading.dropFirst(segments.reduce(0) { $0 + $1.length }))
     }
     // Suggestions never change the normal candidate order or the unfinished romaji.
     private var suggestions: [Entry] = []
@@ -203,14 +224,18 @@ private extension ComposingText {
         chosen = false
         browsing = false
         popup.hide()
+        editor = nil
+        savedConversion = nil
+        candidateData = []
         segments = []
         length = nil
         choices = []
     }
     private func showSelection(_ client: IMKTextInput) {
-        let head = segments.map(\.text).joined()
+        let head = editor?.head ?? segments.map(\.text).joined()
         let current = choices[index]
-        let tail = length.map { String(remaining.dropFirst($0)) } ?? ""
+        let rest = length.map { String(remaining.dropFirst($0)) } ?? ""
+        let tail = editor?.tail ?? rest
         display = head + current + tail
         let active = NSRange(location: head.utf16.count, length: current.utf16.count)
         let text = NSMutableAttributedString(string: display, attributes: [
@@ -235,18 +260,19 @@ private extension ComposingText {
         let reading = remaining
         let prefix = String(input.conversionReading.dropLast(reading.count))
         popup.show(choices, index: index, prefix: prefix, reading: String(reading.prefix(length ?? reading.count)),
-                   suffix: tail, anchor: rect) { [weak self] i in
+                   suffix: rest, anchor: rect) { [weak self] i in
             self?.select(i, client)
         }
     }
     private func select(_ i: Int, _ client: IMKTextInput) {
         guard choices.indices.contains(i) else { return }
         if i != index { usage.candidateMoves += 1 }
+        editor?.choose(choices[i])
         chosen = true
         index = i
         browsing = false
         showSelection(client)
-        if length == nil || length == remaining.count { finish(client) }
+        if editor == nil && (length == nil || length == remaining.count) { finish(client) }
     }
     private var index = 0
     private var pending: Timer?
@@ -288,7 +314,12 @@ private extension ComposingText {
         let value = (choices.isEmpty && display == input.convertTarget ? input.conversionReading : display) + suffix
         let reading = input.conversionReading
         let start = value.isEmpty ? NSNotFound : client.markedRange().location
-        if !IsSecureEventInputEnabled(), chosen, segments.isEmpty, length == nil || length == reading.count,
+        if !IsSecureEventInputEnabled(), let editor {
+            for change in editor.parts.compactMap(\.correction) {
+                do { try Lexicon.shared.learn(change.reading, change.new, replacing:change.old) }
+                catch { NSSound.beep() }
+            }
+        } else if !IsSecureEventInputEnabled(), chosen, segments.isEmpty, length == nil || length == reading.count,
            let firstChoice, firstChoice != display {
             do { try Lexicon.shared.learn(reading, display, replacing:firstChoice) } catch { NSSound.beep() }
         }
@@ -452,13 +483,14 @@ private extension ComposingText {
         if step != 0 && (!choices.isEmpty || step < 0) { usage.candidateMoves += 1 }
         if choices.isEmpty {
             let target = length.map { engine.direct(String(remaining.prefix($0))) } ?? input
-            choices = engine.candidates(target)
+            choices = engine.candidates(target) { self.candidateData = $0 }
             firstChoice = choices.first
             chosen = step < 0
             index = step < 0 ? choices.count - 1 : 0
         } else {
             chosen = step != 0
             index = (index + step + choices.count) % choices.count
+            if step != 0 { editor?.choose(choices[index]) }
         }
         if !choices.isEmpty { showSelection(client) }
     }
@@ -498,7 +530,7 @@ private extension ComposingText {
             display = reading
             client.setMarkedText(reading, selectionRange:NSRange(location:reading.utf16.count,length:0), replacementRange:span)
         } else {
-            choices = engine.candidates(input)
+            choices = engine.candidates(input) { self.candidateData = $0 }
             if !choices.contains(word) { choices.append(word) }
             firstChoice = choices.first
             index = choices.firstIndex(of:word) ?? 0
@@ -535,6 +567,7 @@ private extension ComposingText {
         }
         if hasInput {
             chosen = false
+            if !manage { editor = nil }
             if !manage { display = original ?? input.conversionReading }
             finish(client)
         }
@@ -669,6 +702,15 @@ private extension ComposingText {
         let letter = event.charactersIgnoringModifiers?.lowercased()
         if hasInput, modifiers == .control, let letter {
             cancelPending()
+            if ["a","b","f","e"].contains(letter), navigateClause(letter, client) { return true }
+            if editor != nil && (letter == "i" || letter == "o") {
+                editor?.resize(by: letter == "i" ? -1 : 1) { kana in
+                    engine.candidates(engine.direct(kana)).first ?? kana
+                }
+                usage.segmentEdits += 1
+                showClause(client)
+                return true
+            }
             switch letter {
             case "n", "p":
                 browsing = true
@@ -691,10 +733,11 @@ private extension ComposingText {
                 browsing = letter != "k"
                 if letter == "k" {
                     chosen = false
-                    firstChoice = nil
+                    if editor == nil { firstChoice = nil }
                     let part = String(reading.prefix(length ?? reading.count))
                     choices = [part.applyingTransform(.hiraganaToKatakana, reverse: false) ?? part, part]
                     index = 0
+                    editor?.choose(choices[index])
                     showSelection(client)
                 } else {
                     usage.segmentEdits += 1
@@ -708,10 +751,52 @@ private extension ComposingText {
         }
         if hasInput, modifiers.isEmpty, event.keyCode == 124 || event.keyCode == 123 {
             let forward = event.keyCode == 124
+            if navigateClause(forward ? "f" : "b", client) { return true }
             if length != nil { return moveSegment(forward, client) }
             return edit(forward ? "f" : "b", client)
         }
         return processKey(event, client)
+    }
+
+    private func navigateClause(_ key: String, _ client: IMKTextInput) -> Bool {
+        if editor == nil {
+            guard length == nil, !choices.isEmpty,
+                  let candidate = candidateData.first(where: { $0.text == display }) else { return false }
+            let reading = input.conversionReading
+            let parts = ClauseEditor.split(candidate, reading: reading)
+            guard let session = ClauseEditor(parts: parts, reading: reading, text: display) else { return false }
+            savedConversion = (choices, index, browsing, chosen)
+            editor = session
+        }
+        editor?.move(key)
+        showClause(client)
+        return true
+    }
+
+    private func showClause(_ client: IMKTextInput) {
+        guard let part = editor?.current else { return }
+        length = part.reading.count
+        let alternatives = engine.candidates(engine.direct(part.reading))
+        choices = [part.initial]
+        if let editor {
+            let head = editor.head, tail = editor.tail
+            for candidate in candidateData where candidate.text.hasPrefix(head) && candidate.text.hasSuffix(tail) {
+                let local = String(candidate.text.dropFirst(head.count).dropLast(tail.count))
+                if !local.isEmpty && !choices.contains(local) { choices.append(local) }
+            }
+        }
+        if !part.suffix.isEmpty {
+            let stem = String(part.reading.dropLast(part.suffix.count))
+            for word in engine.candidates(engine.direct(stem)).prefix(8) {
+                let value = word + part.suffix
+                if !choices.contains(value) { choices.append(value) }
+            }
+        }
+        for value in alternatives where !choices.contains(value) { choices.append(value) }
+        if !choices.contains(part.text) { choices.append(part.text) }
+        index = choices.firstIndex(of: part.text) ?? 0
+        browsing = true
+        showSelection(client)
     }
 
     private func moveSegment(_ forward: Bool, _ client: IMKTextInput) -> Bool {
@@ -748,6 +833,17 @@ private extension ComposingText {
     }
 
     private func cancel(_ client: IMKTextInput) {
+        if let saved = savedConversion {
+            editor = nil
+            savedConversion = nil
+            length = nil
+            choices = saved.choices
+            index = saved.index
+            browsing = saved.browsing
+            chosen = saved.chosen
+            showSelection(client)
+            return
+        }
         if let original {
             usage = Usage()
             firstChoice = nil
