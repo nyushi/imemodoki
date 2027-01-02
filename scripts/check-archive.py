@@ -13,7 +13,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
         member = name.removeprefix("Imemodoki.app/Contents/")
         if member not in {"Info.plist", "MacOS/Imemodoki", "_CodeSignature/CodeResources",
                           "Resources/VoiceStart.wav", "Resources/VoiceNoTarget.wav",
-                          "Resources/ThirdPartyNotices.txt"} and not (
+                          "Resources/AppIcon.icns", "Resources/ThirdPartyNotices.txt"} and not (
             member.startswith("Resources/") and ".bundle/" in member
         ):
             raise SystemExit("unexpected member: " + member)

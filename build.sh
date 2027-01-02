@@ -24,6 +24,7 @@ cp Info.plist "$app/Contents/"
 cp "$bin/Imemodoki" "$app/Contents/MacOS/"
 xcrun strip -S -x "$app/Contents/MacOS/Imemodoki"
 cp Resources/VoiceStart.wav Resources/VoiceNoTarget.wav "$app/Contents/Resources/"
+cp Resources/AppIcon.icns "$app/Contents/Resources/"
 ./scripts/notices.sh > "$app/Contents/Resources/ThirdPartyNotices.txt"
 for bundle in "$bin"/*.bundle; do
     ditto "$bundle" "$app/Contents/Resources/$(basename "$bundle")"
